@@ -1,0 +1,91 @@
+# BridgeChat iOS 用户客户端
+
+原生 SwiftUI 工程，目标 iOS 15 或更高，Bundle ID 为 `app.bridgechat.ios`，版本 `0.2.0`，Build `2`。只提供用户注册、登录、激活码兑换、会话和文字聊天；没有后台管理界面，也不要求手机端输入 Telegram 手机号、验证码或两步验证密码。
+
+此工程提供两种构建入口：GitHub Actions / Mac 上生成**未签名真机 IPA**，以及自行配置证书后导出已签名 IPA。未签名产物需要你使用自己的证书及匹配的描述文件签名后才能安装。构建成功与否以 Actions 的实际运行和产物校验结果为准；真机功能仍需安装后验收。
+
+## GitHub Actions 生成未签名 IPA
+
+仓库根目录的 `.github/workflows/ios-unsigned.yml` 使用 GitHub macOS 15 运行器，无需配置苹果证书、密码或 Secrets。
+
+1. 推送工程到 `main`，或在 Actions → **Build unsigned iOS IPA** 中选择 **Run workflow**。
+2. 等待任务成功，在运行页面下载 `BridgeChat-iOS-unsigned-运行序号` artifact。
+3. 解压 artifact，获得 `BridgeChat-0.2.0-unsigned.ipa`、SHA-256 文件、IPA 校验报告和 Xcode 版本记录。
+4. 使用自己的签名工具对 IPA 签名，并配置匹配 Bundle ID 的描述文件，然后安装。
+
+`build-unsigned.sh` 使用 Release、iPhoneOS SDK、`arm64` 架构 Archive，在关闭代码签名后将真实 `.app` 打包到 `Payload/BridgeChat.app`。`verify-unsigned-ipa.py` 检查平台、Mach-O 可执行文件、权限和版本，避免误交付模拟器包或源码压缩包。未签名 IPA 不可直接上传到要求签名的服务器安装发布入口，签名完成后再发布。
+
+Mac 本地执行同一流程：
+
+```sh
+bash build-unsigned.sh
+```
+
+输出位于 `build/unsigned.随机字符/artifacts/`，每次使用独立目录。Windows 可运行 `python verify-unsigned-ipa.py 文件.ipa` 复核下载产物，不能执行 Xcode 构建。
+
+## 打开并运行
+
+1. 在安装了 Xcode 的 Mac 上打开 `BridgeChat.xcodeproj`，选择共享 Scheme `BridgeChat`。
+2. 配置你自己的 Apple Developer Team、签名证书及匹配 `app.bridgechat.ios` 的描述文件。仓库不包含任何证书私钥或描述文件。
+3. 如先用模拟器编译检查，可执行：
+
+```sh
+xcodebuild -project BridgeChat.xcodeproj -scheme BridgeChat \
+  -configuration Debug -destination 'generic/platform=iOS Simulator' \
+  CODE_SIGNING_ALLOWED=NO build
+```
+
+4. 运行后填写具有系统信任证书的 **HTTPS** 服务器地址，注册本系统账号并登录，再兑换管理员生成的激活码。仅成功分配空闲 Telegram 账号后开始计算时长；没有可用账号时应保留激活码等待管理员处理。
+
+iOS 不开放明文 HTTP 调试例外，也不会忽略证书验证。服务器地址与原生 TLS 信任链必须配置正确；本地联调可用受信任的 HTTPS 开发入口。
+
+## 证书签名分发
+
+此项目按证书签名分发准备，没有 App Store 跳转入口。
+
+- **Ad Hoc / Release Testing**：使用你所属团队的有效发行证书和对应描述文件；目标设备须登记并包含在描述文件中。
+- **企业内部分发**：仅在你确有适用的 Apple Developer Enterprise Program 权限时，使用对应企业发行证书及描述文件，面向其允许的组织内部使用范围。
+- iOS 安装时仍会验证签名、设备资格及描述文件有效期。证书或描述文件失效后需要重新合法签名和发布；此工程没有绕过签名验证的逻辑。
+
+可在 Xcode 中 Archive，再从 Organizer 导出；也可使用已提供的脚本：
+
+```sh
+export BRIDGECHAT_TEAM_ID='YOUR_TEAM_ID'
+export BRIDGECHAT_PROFILE_NAME='YOUR_PROFILE_NAME'
+export BRIDGECHAT_SIGNING_IDENTITY='Apple Distribution'
+export BRIDGECHAT_EXPORT_METHOD='release-testing'
+bash macbuild.sh
+```
+
+脚本首先检查本机 `xcodebuild -help` 是否支持所选导出方式，然后使用手动签名 Archive 并导出到 `build/export`。旧版 Xcode 若只支持旧名称，可明确设置 `BRIDGECHAT_EXPORT_METHOD=ad-hoc`；具有合法企业分发资格时可设为 `enterprise`。以当前安装的 Xcode 和实际描述文件支持的方式为准。`ExportOptions.plist.example` 是不含私密资料的配置示例。
+
+不要把 `.p12`、私钥密码或 `.mobileprovision` 提交到工程。构建时需要证书及其私钥已在 Mac 钥匙串中、对应描述文件已安装。要使后续更新覆盖原 App，应保持匹配的 Bundle ID、签名身份与描述文件，并递增 Build。
+
+## 更新入口
+
+账号页面调用服务器的 `GET /v1/updates/ios`。检测到更高 Build 后，只有与 API 地址**同源的 HTTPS** `install_url` 会被接受。用户点击并确认后，在 Safari 打开服务器安装页；由系统继续完成证书验证和安装确认。App 不会静默下载执行或替换自身。
+
+IPA 打包和后台发布由整个项目的升级工具处理。本 iOS 工程不会把管理员密钥或服务器控制密钥放入 App。
+
+## 会话与有效期
+
+- 访问令牌保存在 `WhenUnlockedThisDeviceOnly` 钥匙串项；用户名、密码、激活码、聊天正文不会持久写入 UserDefaults 或磁盘聊天数据库。UserDefaults 仅保存服务器地址。
+- API 请求使用临时 URLSession、无磁盘缓存，拒绝重定向，不会把 Bearer 令牌跟随跳转发送到其他来源。
+- 激活有效期使用服务器返回的 `server_time` 与 `expires_at` 计算单调时钟截止时间，前台定时退出，返回前台也会再次检查。到期及服务器返回 401 时清除钥匙串令牌、消息列表和当前会话。
+- 进入后台时清空展示数据并显示遮罩；重新进入前台需重新验证服务端状态。进程重启后不恢复历史聊天正文，须在线确认授权后才重新加载。
+- 前台约每 3 秒轮询，历史窗口 50–200 条，每次替换完整窗口，反映编辑及删除。仅将实际落在消息视口中的收到消息提交已读。未知媒体和定时消息沿用服务器占位显示。
+- 同一发送尝试的重试复用 UUID，避免超时重试直接导致重复消息。`pending` 表示尚在发送，`sent` 不代表对方已读。
+
+## Mac / 真机验收清单
+
+当前尚未执行以下检查，不能把静态检查视为编译或真机通过：
+
+1. 用 Xcode 编译模拟器与 Release Archive，修复当前 SDK 给出的任何编译或签名问题。
+2. 验证注册、错误密码、无空闲账号、激活成功及同一个激活码重复兑换。
+3. 管理员停用用户或撤销激活后，确认 App 收到 401 并清空私密界面。
+4. 使用短时长测试激活码，验证前台、后台后返回、断网及重启后的到期行为。
+5. 发送、接收、重试、加载更多、删除消息及滚动已读；检查前后台切换不泄露聊天截图。
+6. 对合法登记设备安装签名 IPA，再发布更高 Build，验证同源 HTTPS 安装页与系统安装提示。
+
+官方资料：[Xcode 分发流程](https://developer.apple.com/documentation/xcode/distributing-your-app-for-beta-testing-and-releases)、[Archive 导出文件](https://help.apple.com/xcode/mac/current/en.lproj/deva1f2ab5a2.html)、[命令行构建与导出](https://developer.apple.com/library/archive/technotes/tn2339/_index.html)、[Keychain Services](https://developer.apple.com/documentation/security/keychain-services)。
+
