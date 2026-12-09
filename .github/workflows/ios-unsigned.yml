@@ -1,0 +1,57 @@
+name: Build unsigned iOS IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, 'codex/bridgechat-ios-ipa']
+    paths:
+      - 'ios/**'
+      - 'BridgeChat/**'
+      - 'BridgeChat.xcodeproj/**'
+      - 'build-unsigned.sh'
+      - 'verify-unsigned-ipa.py'
+      - '.github/workflows/ios-unsigned.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-unsigned-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Archive for iPhone and package unsigned IPA
+        id: build
+        shell: bash
+        run: |
+          if [[ -f ios/build-unsigned.sh ]]; then
+            bash ios/build-unsigned.sh
+          else
+            bash build-unsigned.sh
+          fi
+      - name: Upload unsigned IPA and validation
+        uses: actions/upload-artifact@v4
+        with:
+          name: BridgeChat-iOS-unsigned-${{ github.run_number }}
+          path: ${{ steps.build.outputs.artifact_dir }}/*
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+      - name: Upload Xcode diagnostics
+        if: always() && steps.build.outputs.build_root != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: BridgeChat-iOS-build-log-${{ github.run_number }}
+          path: |
+            ${{ steps.build.outputs.build_root }}/xcodebuild.log
+            ${{ steps.build.outputs.build_root }}/xcode-version.txt
+          if-no-files-found: warn
+          retention-days: 7

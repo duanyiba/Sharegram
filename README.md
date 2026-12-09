@@ -88,4 +88,3 @@ IPA 打包和后台发布由整个项目的升级工具处理。本 iOS 工程�
 6. 对合法登记设备安装签名 IPA，再发布更高 Build，验证同源 HTTPS 安装页与系统安装提示。
 
 官方资料：[Xcode 分发流程](https://developer.apple.com/documentation/xcode/distributing-your-app-for-beta-testing-and-releases)、[Archive 导出文件](https://help.apple.com/xcode/mac/current/en.lproj/deva1f2ab5a2.html)、[命令行构建与导出](https://developer.apple.com/library/archive/technotes/tn2339/_index.html)、[Keychain Services](https://developer.apple.com/documentation/security/keychain-services)。
-
