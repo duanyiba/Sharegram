@@ -40,7 +40,7 @@ jobs:
       - name: Upload unsigned IPA and validation
         uses: actions/upload-artifact@v4
         with:
-          name: BridgeChat-iOS-unsigned-${{ github.run_number }}
+          name: BridgeChat-iOS-unsigned-${{ github.run_number }}-${{ github.run_attempt }}
           path: ${{ steps.build.outputs.artifact_dir }}/*
           if-no-files-found: error
           retention-days: 14
@@ -49,7 +49,7 @@ jobs:
         if: always() && steps.build.outputs.build_root != ''
         uses: actions/upload-artifact@v4
         with:
-          name: BridgeChat-iOS-build-log-${{ github.run_number }}
+          name: BridgeChat-iOS-build-log-${{ github.run_number }}-${{ github.run_attempt }}
           path: |
             ${{ steps.build.outputs.build_root }}/xcodebuild.log
             ${{ steps.build.outputs.build_root }}/xcode-version.txt

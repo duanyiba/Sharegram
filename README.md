@@ -4,12 +4,14 @@
 
 此工程提供两种构建入口：GitHub Actions / Mac 上生成**未签名真机 IPA**，以及自行配置证书后导出已签名 IPA。未签名产物需要你使用自己的证书及匹配的描述文件签名后才能安装。构建成功与否以 Actions 的实际运行和产物校验结果为准；真机功能仍需安装后验收。
 
+2026-12-09 首次云端构建已通过：Xcode 16.4、iPhoneOS SDK 18.5、Release/arm64，版本 `0.2.0` / Build `2`。下载产物已在 Windows 再次通过包结构、可执行权限、Mach-O 真机架构及 SHA-256 校验。[首次成功构建记录](https://github.com/duanyiba/Sharegram/actions/runs/48322574530)。这不代表签名、安装或真机功能测试已经完成。
+
 ## GitHub Actions 生成未签名 IPA
 
 仓库根目录的 `.github/workflows/ios-unsigned.yml` 使用 GitHub macOS 15 运行器，无需配置苹果证书、密码或 Secrets。
 
 1. 推送工程到 `main`，或在 Actions → **Build unsigned iOS IPA** 中选择 **Run workflow**。
-2. 等待任务成功，在运行页面下载 `BridgeChat-iOS-unsigned-运行序号` artifact。
+2. 等待任务成功，在运行页面下载 `BridgeChat-iOS-unsigned-运行序号-尝试次数` artifact（首次构建的名称没有尝试次数后缀）。
 3. 解压 artifact，获得 `BridgeChat-0.2.0-unsigned.ipa`、SHA-256 文件、IPA 校验报告和 Xcode 版本记录。
 4. 使用自己的签名工具对 IPA 签名，并配置匹配 Bundle ID 的描述文件，然后安装。
 
@@ -78,9 +80,9 @@ IPA 打包和后台发布由整个项目的升级工具处理。本 iOS 工程�
 
 ## Mac / 真机验收清单
 
-当前尚未执行以下检查，不能把静态检查视为编译或真机通过：
+Release 真机架构 Archive 和未签名 IPA 结构检查已通过；以下真机验收尚未完成：
 
-1. 用 Xcode 编译模拟器与 Release Archive，修复当前 SDK 给出的任何编译或签名问题。
+1. 配置实际证书与描述文件完成签名，在适用的真机安装启动；模拟器测试尚未执行。
 2. 验证注册、错误密码、无空闲账号、激活成功及同一个激活码重复兑换。
 3. 管理员停用用户或撤销激活后，确认 App 收到 401 并清空私密界面。
 4. 使用短时长测试激活码，验证前台、后台后返回、断网及重启后的到期行为。
