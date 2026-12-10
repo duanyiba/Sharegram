@@ -2,7 +2,7 @@ import Foundation
 
 /// Deployment configuration is compiled into the app, never restored from user preferences.
 enum AppEndpoint {
-    static let address = "http://203.91.74.14:8080"
+    static let address = "http://203.91.74.14:9979"
 
     static func url() throws -> URL {
         guard let parts = URLComponents(string: address),

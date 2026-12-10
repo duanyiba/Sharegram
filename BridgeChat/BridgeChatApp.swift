@@ -207,7 +207,7 @@ struct AccountScreen: View {
             List {
                 Section("当前用户") { Text(store.auth?.user?.username ?? "") }
                 Section("版本与更新") {
-                    Text("BridgeChat \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.2.1")（\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "3")）")
+                    Text("BridgeChat \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.2.2")（\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "4")）")
                     Button("检查签名安装包更新") { Task { await store.checkUpdate() } }
                     if !store.updateDescription.isEmpty { Text(store.updateDescription).font(.footnote) }
                     if store.installURL != nil { Button("打开安装页面") { confirmInstall = true } }
