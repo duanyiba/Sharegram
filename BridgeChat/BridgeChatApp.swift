@@ -69,8 +69,6 @@ struct LoginScreen: View {
                 Text("你的消息，随身连接").font(.title.bold())
                 Text("这是使用 Telegram API 的第三方客户端。使用本系统账号登录；Telegram 账号由服务器管理。").font(.subheadline).foregroundColor(.secondary)
                 Picker("账号操作", selection: $register) { Text("登录").tag(false); Text("注册").tag(true) }.pickerStyle(.segmented)
-                TextField("HTTPS 服务器地址", text: $store.serverAddress).textContentType(.URL).keyboardType(.URL)
-                    .textInputAutocapitalization(.never).autocorrectionDisabledCompat()
                 TextField("用户名（3–32 位字母、数字、下划线）", text: $username).textContentType(.username)
                     .textInputAutocapitalization(.never).autocorrectionDisabledCompat()
                 SecureField("密码（至少 12 位）", text: $password).textContentType(register ? .newPassword : .password)
@@ -207,9 +205,9 @@ struct AccountScreen: View {
     var body: some View {
         NavigationView {
             List {
-                Section("当前用户") { Text(store.auth?.user?.username ?? ""); Text(store.serverAddress).font(.footnote) }
+                Section("当前用户") { Text(store.auth?.user?.username ?? "") }
                 Section("版本与更新") {
-                    Text("BridgeChat 0.2.0（2）")
+                    Text("BridgeChat \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.2.1")（\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "3")）")
                     Button("检查签名安装包更新") { Task { await store.checkUpdate() } }
                     if !store.updateDescription.isEmpty { Text(store.updateDescription).font(.footnote) }
                     if store.installURL != nil { Button("打开安装页面") { confirmInstall = true } }

@@ -11,6 +11,16 @@
 <key>CFBundleShortVersionString</key><string>$(MARKETING_VERSION)</string>
 <key>CFBundleVersion</key><string>$(CURRENT_PROJECT_VERSION)</string>
 <key>LSRequiresIPhoneOS</key><true/>
+<key>NSAppTransportSecurity</key><dict>
+  <!-- iOS 15/16 allow IP loads by default; iOS 17+ supports this exact-IP exception.
+       APIClient additionally enforces the compiled scheme, host and port. -->
+  <key>NSExceptionDomains</key><dict>
+    <key>203.91.74.14</key><dict>
+      <key>NSExceptionAllowsInsecureHTTPLoads</key><true/>
+      <key>NSIncludesSubdomains</key><false/>
+    </dict>
+  </dict>
+</dict>
 <key>UIApplicationSceneManifest</key><dict><key>UIApplicationSupportsMultipleScenes</key><false/></dict>
 <key>UILaunchScreen</key><dict/>
 <key>UISupportedInterfaceOrientations</key><array><string>UIInterfaceOrientationPortrait</string><string>UIInterfaceOrientationLandscapeLeft</string><string>UIInterfaceOrientationLandscapeRight</string></array>

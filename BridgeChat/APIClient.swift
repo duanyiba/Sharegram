@@ -1,5 +1,38 @@
 import Foundation
 
+/// Deployment configuration is compiled into the app, never restored from user preferences.
+enum AppEndpoint {
+    static let address = "http://203.91.74.14:8080"
+
+    static func url() throws -> URL {
+        guard let parts = URLComponents(string: address),
+              let scheme = parts.scheme?.lowercased(), ["http", "https"].contains(scheme),
+              let host = parts.host, !host.isEmpty,
+              parts.user == nil, parts.password == nil, parts.query == nil, parts.fragment == nil,
+              let value = parts.url else {
+            throw APIError(status: 0, message: "服务连接配置异常，请联系管理员更新客户端。")
+        }
+        return value
+    }
+
+    static func permits(_ candidate: URL) -> Bool {
+        guard let fixed = try? url(), candidate.user == nil, candidate.password == nil else { return false }
+        let expectedScheme = fixed.scheme?.lowercased()
+        let defaultPort = expectedScheme == "https" ? 443 : 80
+        return candidate.scheme?.lowercased() == expectedScheme
+            && candidate.host?.lowercased() == fixed.host?.lowercased()
+            && (candidate.port ?? defaultPort) == (fixed.port ?? defaultPort)
+    }
+
+    static func matchesSavedEndpoint(_ stored: String) -> Bool {
+        guard let candidate = URL(string: stored.trimmingCharacters(in: .whitespacesAndNewlines)),
+              candidate.query == nil, candidate.fragment == nil,
+              let fixed = try? url(), permits(candidate) else { return false }
+        let slashes = CharacterSet(charactersIn: "/")
+        return candidate.path.trimmingCharacters(in: slashes) == fixed.path.trimmingCharacters(in: slashes)
+    }
+}
+
 struct PlatformUser: Decodable {
     let id: String
     let username: String
@@ -49,7 +82,8 @@ struct APIError: LocalizedError {
     var errorDescription: String? { message }
 }
 
-/// HTTPS with system certificate validation. Redirects are never followed with credentials.
+/// Only the compiled API origin is allowed. TLS still uses system trust when applicable.
+/// Redirects are never followed with credentials.
 // URLSession retains its delegate and may call it off the main actor. Mutable
 // session state is lock-protected; the delegate never accesses UI state.
 final class APIClient: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
@@ -74,15 +108,13 @@ final class APIClient: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
         return created
     }
 
-    init(address: String) throws {
-        guard let components = URLComponents(string: address.trimmingCharacters(in: .whitespacesAndNewlines)),
-              components.scheme?.lowercased() == "https", let host = components.host, !host.isEmpty,
-              components.user == nil, components.password == nil, components.query == nil,
-              components.fragment == nil, let url = components.url else {
-            throw APIError(status: 0, message: "请输入有效的 HTTPS 服务器地址，不能包含账号或查询参数。")
-        }
-        baseURL = url
+    private init(baseURL: URL) {
+        self.baseURL = baseURL
         super.init()
+    }
+
+    static func configured() throws -> APIClient {
+        APIClient(baseURL: try AppEndpoint.url())
     }
 
     func request<T: Decodable>(_ path: String, method: String = "GET", body: [String: Any]? = nil,
@@ -93,7 +125,9 @@ final class APIClient: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
             ? "/" + String(parts[0])
             : baseURL.path.trimmingCharacters(in: CharacterSet(charactersIn: "/")).withLeadingSlash + "/" + String(parts[0])
         components.percentEncodedQuery = parts.count > 1 ? String(parts[1]) : nil
-        guard let url = components.url else { throw APIError(status: 0, message: "请求地址无效。") }
+        guard let url = components.url, AppEndpoint.permits(url) else {
+            throw APIError(status: 0, message: "服务连接配置异常，请联系管理员。")
+        }
         var request = URLRequest(url: url)
         request.httpMethod = method
         request.setValue("application/json", forHTTPHeaderField: "Accept")
@@ -114,9 +148,8 @@ final class APIClient: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     }
 
     func sameOriginInstallURL(_ raw: String) -> URL? {
-        guard let url = URL(string: raw), url.scheme?.lowercased() == "https",
-              url.host?.lowercased() == baseURL.host?.lowercased(),
-              (url.port ?? 443) == (baseURL.port ?? 443), url.user == nil, url.password == nil else { return nil }
+        guard baseURL.scheme?.lowercased() == "https", let url = URL(string: raw),
+              url.scheme?.lowercased() == "https", AppEndpoint.permits(url) else { return nil }
         return url
     }
 

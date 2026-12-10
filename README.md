@@ -1,6 +1,6 @@
 # BridgeChat iOS 用户客户端
 
-原生 SwiftUI 工程，目标 iOS 15 或更高，Bundle ID 为 `app.bridgechat.ios`，版本 `0.2.0`，Build `2`。只提供用户注册、登录、激活码兑换、会话和文字聊天；没有后台管理界面，也不要求手机端输入 Telegram 手机号、验证码或两步验证密码。
+原生 SwiftUI 工程，目标 iOS 15 或更高，Bundle ID 为 `app.bridgechat.ios`，版本 `0.2.1`，Build `3`。用户接口固定为 `http://203.91.74.14:8080`，不提供地址填写或切换入口。只提供用户注册、登录、激活码兑换、会话和文字聊天；没有后台管理界面，也不要求手机端输入 Telegram 手机号、验证码或两步验证密码。
 
 此工程提供两种构建入口：GitHub Actions / Mac 上生成**未签名真机 IPA**，以及自行配置证书后导出已签名 IPA。未签名产物需要你使用自己的证书及匹配的描述文件签名后才能安装。构建成功与否以 Actions 的实际运行和产物校验结果为准；真机功能仍需安装后验收。
 
@@ -12,7 +12,7 @@
 
 1. 推送工程到 `main`，或在 Actions → **Build unsigned iOS IPA** 中选择 **Run workflow**。
 2. 等待任务成功，在运行页面下载 `BridgeChat-iOS-unsigned-运行序号-尝试次数` artifact（首次构建的名称没有尝试次数后缀）。
-3. 解压 artifact，获得 `BridgeChat-0.2.0-unsigned.ipa`、SHA-256 文件、IPA 校验报告和 Xcode 版本记录。
+3. 解压 artifact，获得 `BridgeChat-0.2.1-unsigned.ipa`、SHA-256 文件、IPA 校验报告和 Xcode 版本记录。
 4. 使用自己的签名工具对 IPA 签名，并配置匹配 Bundle ID 的描述文件，然后安装。
 
 `build-unsigned.sh` 使用 Release、iPhoneOS SDK、`arm64` 架构 Archive，在关闭代码签名后将真实 `.app` 打包到 `Payload/BridgeChat.app`。`verify-unsigned-ipa.py` 检查平台、Mach-O 可执行文件、权限和版本，避免误交付模拟器包或源码压缩包。未签名 IPA 不可直接上传到要求签名的服务器安装发布入口，签名完成后再发布。
@@ -37,9 +37,9 @@ xcodebuild -project BridgeChat.xcodeproj -scheme BridgeChat \
   CODE_SIGNING_ALLOWED=NO build
 ```
 
-4. 运行后填写具有系统信任证书的 **HTTPS** 服务器地址，注册本系统账号并登录，再兑换管理员生成的激活码。仅成功分配空闲 Telegram 账号后开始计算时长；没有可用账号时应保留激活码等待管理员处理。
+4. 运行后直接注册本系统账号并登录，再兑换管理员生成的激活码。客户端连接内置地址。仅成功分配空闲 Telegram 账号后开始计算时长；没有可用账号时应保留激活码等待管理员处理。
 
-iOS 不开放明文 HTTP 调试例外，也不会忽略证书验证。服务器地址与原生 TLS 信任链必须配置正确；本地联调可用受信任的 HTTPS 开发入口。
+本版根据指定部署地址对 `203.91.74.14` 设置 HTTP 访问例外，API 层只接受固定协议、主机和端口并拒绝重定向。HTTP 不加密登录凭据和消息；后续切换 HTTPS 时需修改统一地址配置并重新构建，不能仅在客户端外部更改地址。
 
 ## 证书签名分发
 
@@ -65,13 +65,13 @@ bash macbuild.sh
 
 ## 更新入口
 
-账号页面调用服务器的 `GET /v1/updates/ios`。检测到更高 Build 后，只有与 API 地址**同源的 HTTPS** `install_url` 会被接受。用户点击并确认后，在 Safari 打开服务器安装页；由系统继续完成证书验证和安装确认。App 不会静默下载执行或替换自身。
+当前 HTTP 部署不支持 iOS 的 HTTPS 安装清单流程，账号页面说明暂不支持应用内安装更新；新 IPA 需自行签名安装。未来切换 HTTPS 后才使用同源 HTTPS 安装入口，由 Safari/iOS 验证证书并确认安装。App 不会静默替换自身。
 
 IPA 打包和后台发布由整个项目的升级工具处理。本 iOS 工程不会把管理员密钥或服务器控制密钥放入 App。
 
 ## 会话与有效期
 
-- 访问令牌保存在 `WhenUnlockedThisDeviceOnly` 钥匙串项；用户名、密码、激活码、聊天正文不会持久写入 UserDefaults 或磁盘聊天数据库。UserDefaults 仅保存服务器地址。
+- 访问令牌保存在 `WhenUnlockedThisDeviceOnly` 钥匙串项；用户名、密码、激活码、聊天正文不会持久写入 UserDefaults 或磁盘聊天数据库。不再读取或保存 UserDefaults 的服务器地址，旧令牌只在保存的服务地址与内置地址一致时恢复，否则清理并重新登录。
 - API 请求使用临时 URLSession、无磁盘缓存，拒绝重定向，不会把 Bearer 令牌跟随跳转发送到其他来源。
 - 激活有效期使用服务器返回的 `server_time` 与 `expires_at` 计算单调时钟截止时间，前台定时退出，返回前台也会再次检查。到期及服务器返回 401 时清除钥匙串令牌、消息列表和当前会话。
 - 进入后台时清空展示数据并显示遮罩；重新进入前台需重新验证服务端状态。进程重启后不恢复历史聊天正文，须在线确认授权后才重新加载。

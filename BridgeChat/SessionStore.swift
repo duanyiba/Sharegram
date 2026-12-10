@@ -4,7 +4,6 @@ import SwiftUI
 @MainActor final class SessionStore: ObservableObject {
     enum Phase { case signedOut, validating, waiting, ready }
     @Published var phase: Phase = .signedOut
-    @Published var serverAddress = UserDefaults.standard.string(forKey: "serverAddress") ?? ""
     @Published var busy = false
     @Published var errorMessage: String?
     @Published var auth: AuthReply?
@@ -28,6 +27,11 @@ import SwiftUI
     private var visibleIDs = Set<String>()
     private var sentReadIDs = Set<String>()
 
+    init() {
+        // Retire the former editable address without ever reading or using it.
+        UserDefaults.standard.removeObject(forKey: "serverAddress")
+    }
+
     func foregroundChanged(_ active: Bool) {
         foreground = active
         poller?.cancel()
@@ -40,8 +44,8 @@ import SwiftUI
         if isExpired() { expire(); return }
         poller = Task { [weak self] in
             guard let self = self else { return }
-            if self.token == nil, let saved = TokenVault.load() {
-                do { self.api = try APIClient(address: saved.server); self.token = saved.token; self.serverAddress = saved.server; self.phase = .validating }
+            if self.token == nil, let savedToken = TokenVault.load() {
+                do { self.api = try APIClient.configured(); self.token = savedToken; self.phase = .validating }
                 catch { self.signOutLocal(); self.errorMessage = error.localizedDescription }
             }
             while !Task.isCancelled && self.foreground {
@@ -74,17 +78,16 @@ import SwiftUI
         var acceptedClient = false
         defer { if !acceptedClient { candidateClient?.cancel() } }
         do {
-            let client = try APIClient(address: serverAddress)
+            let client = try APIClient.configured()
             candidateClient = client
             if register {
                 let _: RegisterReply = try await client.request("v1/users/register", method: "POST", body: ["username": username, "password": password])
             }
             let reply: AuthReply = try await client.request("v1/users/login", method: "POST", body: ["username": username, "password": password])
             guard requestEpoch == epoch, let newToken = reply.token else { throw CancellationError() }
-            try TokenVault.save(newToken, server: serverAddress)
+            try TokenVault.save(newToken)
             api = client; token = newToken
             acceptedClient = true
-            UserDefaults.standard.set(serverAddress, forKey: "serverAddress")
             applyAuth(reply)
             if foreground { foregroundChanged(true) }
         } catch { if !(error is CancellationError) { errorMessage = error.localizedDescription } }
@@ -189,7 +192,7 @@ import SwiftUI
     }
     func logout() async {
         let oldToken = token
-        let client = try? APIClient(address: api?.baseURL.absoluteString ?? "")
+        let client = try? APIClient.configured()
         signOutLocal()
         if let client = client, let oldToken = oldToken {
             defer { client.cancel() }
@@ -204,9 +207,14 @@ import SwiftUI
         installURL = nil; updateDescription = ""; phase = .signedOut
     }
     func checkUpdate() async {
+        guard api?.baseURL.scheme?.lowercased() == "https" else {
+            installURL = nil
+            updateDescription = "当前服务暂不支持 iOS 在线安装更新，请联系管理员获取签名安装包。"
+            return
+        }
         do {
             let update: IOSUpdate = try await authorized("v1/updates/ios")
-            let current = Int(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "2") ?? 2
+            let current = Int(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "3") ?? 3
             guard update.available, (update.version_code ?? 0) > current else { updateDescription = "当前已是最新发布版本。"; installURL = nil; return }
             guard let raw = update.install_url, let url = api?.sameOriginInstallURL(raw) else { throw APIError(status: 0, message: "更新安装页必须与服务器使用同一个 HTTPS 来源。") }
             installURL = url; updateDescription = "发现 \(update.version_name ?? "新版本")。将打开签名安装页面，由你确认安装。"
