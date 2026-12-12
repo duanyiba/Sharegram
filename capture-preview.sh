@@ -24,10 +24,10 @@ cleanup() {
 }
 trap cleanup EXIT
 
-python3 - "$build_root" <<'PY'
+python3 - "$build_root" "$artifact_dir" <<'PY'
 from pathlib import Path
 import json, os, subprocess, sys
-root = Path(sys.argv[1])
+root, artifacts = map(Path, sys.argv[1:])
 minimum = int(os.environ.get('BRIDGECHAT_MIN_SDK_MAJOR', '26'))
 runtimes = [r for r in json.loads((root/'simulator-runtimes.json').read_text())['runtimes']
             if r.get('isAvailable') and r['identifier'].startswith('com.apple.CoreSimulator.SimRuntime.iOS-')
@@ -38,39 +38,82 @@ runtime = max(runtimes, key=lambda r: tuple(map(int, r['version'].split('.'))))
 types = json.loads((root/'simulator-types.json').read_text())['devicetypes']
 phones = {d['name']: d for d in types if d['name'].startswith('iPhone')}
 created_path = root/'preview-created-devices.txt'
+diagnostics = {'runtime': runtime['identifier'], 'runtime_version': runtime['version'],
+               'available_iphone_types': sorted(phones), 'attempts': []}
+def save_diagnostics():
+    data = json.dumps(diagnostics, indent=2)
+    (root/'simulator-device-diagnostics.json').write_text(data, encoding='utf-8')
+    (artifacts/'simulator-device-diagnostics.json').write_text(data, encoding='utf-8')
+def save_selection(selection):
+    data = json.dumps(selection, indent=2)
+    (root/'simulator-selection.json').write_text(data, encoding='utf-8')
+    (artifacts/'simulator-selection.json').write_text(data, encoding='utf-8')
+def text_tail(value):
+    if isinstance(value, bytes):
+        value = value.decode('utf-8', errors='replace')
+    return (value or '')[-4000:]
+def record(role, name, result, stage, outcome=None):
+    item = {'role': role, 'device': name, 'result': result, 'stage': stage}
+    if outcome is not None:
+        item.update(returncode=getattr(outcome, 'returncode', None),
+                    stdout=text_tail(getattr(outcome, 'stdout', '')),
+                    stderr=text_tail(getattr(outcome, 'stderr', '')))
+        if isinstance(outcome, subprocess.TimeoutExpired):
+            item['timeout_seconds'] = outcome.timeout
+    diagnostics['attempts'].append(item)
+    save_diagnostics()
+    return item
+save_diagnostics()
 def create(role, candidates):
     attempts = []
-    for name in candidates:
+    for name in dict.fromkeys(candidates):
         if name not in phones:
+            attempts.append(record(role, name, 'device_type_not_installed', 'select'))
             continue
-        result = subprocess.run(['xcrun', 'simctl', 'create', f'BridgeChat-{role}-{os.getpid()}',
-                                 phones[name]['identifier'], runtime['identifier']], text=True, capture_output=True)
+        try:
+            result = subprocess.run(['xcrun', 'simctl', 'create', f'BridgeChat-{role}-{os.getpid()}',
+                                     phones[name]['identifier'], runtime['identifier']], text=True,
+                                    capture_output=True, timeout=30)
+        except subprocess.TimeoutExpired as error:
+            attempts.append(record(role, name, 'create_timeout', 'create', error))
+            continue
         if result.returncode:
-            attempts.append({'device': name, 'result': 'not_supported_by_runtime'})
+            attempts.append(record(role, name, 'create_failed', 'create', result))
             continue
         device = result.stdout.strip()
         with created_path.open('a') as output:
             output.write(device+'\n')
         # create may accept a hardware/runtime combination that cannot boot.
+        stage = 'boot'
         try:
-            subprocess.run(['xcrun', 'simctl', 'boot', device], check=True, capture_output=True, timeout=30)
-            subprocess.run(['xcrun', 'simctl', 'bootstatus', device, '-b'], check=True, capture_output=True, timeout=150)
-        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
-            subprocess.run(['xcrun', 'simctl', 'shutdown', device], capture_output=True)
-            subprocess.run(['xcrun', 'simctl', 'delete', device], capture_output=True)
-            attempts.append({'device': name, 'result': 'could_not_boot'})
+            subprocess.run(['xcrun', 'simctl', 'boot', device], check=True, text=True, capture_output=True, timeout=30)
+            stage = 'bootstatus'
+            subprocess.run(['xcrun', 'simctl', 'bootstatus', device, '-b'], check=True, text=True, capture_output=True, timeout=150)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+            attempts.append(record(role, name, 'could_not_boot', stage, error))
+            subprocess.run(['xcrun', 'simctl', 'shutdown', device], capture_output=True, timeout=30)
+            subprocess.run(['xcrun', 'simctl', 'delete', device], capture_output=True, timeout=30)
             continue
-        subprocess.run(['xcrun', 'simctl', 'shutdown', device], check=True, capture_output=True)
+        subprocess.run(['xcrun', 'simctl', 'shutdown', device], check=True, capture_output=True, timeout=30)
+        record(role, name, 'selected', 'bootstatus')
         return {'udid': device, 'name': name, 'device_type': phones[name]['identifier'],
                 'runtime': runtime['identifier'], 'runtime_version': runtime['version'], 'attempts': attempts}
     raise SystemExit(f'Could not boot a dedicated {role} iPhone simulator.')
 primary_names = ['iPhone 17', 'iPhone 18 Pro', 'iPhone 16', 'iPhone 17 Pro', 'iPhone 15']
 primary = create('standard', primary_names + sorted(set(phones)-set(primary_names)))
-compact = create('compact', ['iPhone SE (3rd generation)', 'iPhone 13 mini', 'iPhone 12 mini',
-                              'iPhone 17e', 'iPhone 16e', 'iPhone 16', 'iPhone 15'])
-selection = {'standard': primary, 'compact': compact,
-             'compact_note': 'Actual model and image dimensions are reported; compact uses the first supported candidate.'}
-(root/'simulator-selection.json').write_text(json.dumps(selection, indent=2), encoding='utf-8')
+# Publish the known-good standard selection now. An unavailable compact device
+# must not prevent the separate fixture host from inspecting real view layouts.
+selection = {'standard': primary, 'compact': None, 'compact_device_tested': False,
+             'compact_substituted': False, 'compact_status': 'selection_pending'}
+save_selection(selection)
+small_phones = ['iPhone SE (3rd generation)', 'iPhone 13 mini', 'iPhone 12 mini']
+compact = create('compact', small_phones + ['iPhone 17e', 'iPhone 16e', 'iPhone 16', 'iPhone 15', primary['name']])
+substituted = compact['name'] not in small_phones
+selection.update(compact=compact, compact_device_tested=not substituted,
+                 compact_substituted=substituted, compact_status='substituted' if substituted else 'small_device_selected',
+                 compact_substitution_reason='No preferred SE/mini could boot; captured the reported supported iPhone instead.' if substituted else None,
+                 compact_note='Only an actually booted SE/mini counts as the small-screen device; substitutes never pass that requirement.')
+save_selection(selection)
 print(json.dumps(selection))
 PY
 
@@ -105,6 +148,11 @@ def actual(setting):
 row = {'case': case, 'role': role, 'device': device['name'], 'runtime': device['runtime_version'],
        'appearance': appearance, 'content_size': size, 'actual_appearance': actual('appearance'),
        'actual_content_size': actual('content_size'), 'screenshot': f'ios-login-{case}.png'}
+if role == 'compact':
+    selection = json.loads((root/'simulator-selection.json').read_text())
+    row.update(compact_device_tested=selection['compact_device_tested'],
+               compact_substituted=selection['compact_substituted'],
+               compact_substitution_reason=selection['compact_substitution_reason'])
 if row['actual_appearance'] != appearance or row['actual_content_size'] != size:
     raise SystemExit('Simulator appearance or Dynamic Type did not match the requested preview case: '+json.dumps(row))
 with (root/'preview-cases.jsonl').open('a', encoding='utf-8') as output:
@@ -151,8 +199,14 @@ for row in cases:
         row['ocr'] = {'ok': False, 'case': case, 'error': str(error)}
         output.write_text(json.dumps(row['ocr'], indent=2), encoding='utf-8')
 shutil.copyfile(artifacts/'ios-login-light-ocr.json', artifacts/'ios-login-ocr.json')
-passed = len(cases) == 4 and all(row['ocr_exit_code'] == 0 and row['ocr'].get('ok') is True for row in cases)
+selection = json.loads((root/'simulator-selection.json').read_text(encoding='utf-8'))
+compact_tested = selection.get('compact_device_tested') is True and any(row['case'] == 'compact' for row in cases)
+ocr_passed = len(cases) == 4 and all(row['ocr_exit_code'] == 0 and row['ocr'].get('ok') is True for row in cases)
+passed = ocr_passed and compact_tested
 report = {'ok': passed, 'cases': cases,
+          'ocr_passed': ocr_passed, 'compact_device_tested': compact_tested,
+          'compact_substituted': selection.get('compact_substituted', False),
+          'compact_substitution_reason': selection.get('compact_substitution_reason'),
           'scope': 'Unauthenticated native login rendering only; no Telegram credentials, chat fixtures or authentication bypass.',
           'limitations': 'OCR checks visible Chinese text and image dimensions; signed-device, interactive keyboard, authenticated chat and screen-reader checks are separate.'}
 (artifacts/'preview-validation.json').write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding='utf-8')
