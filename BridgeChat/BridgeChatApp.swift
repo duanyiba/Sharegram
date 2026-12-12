@@ -444,7 +444,7 @@ struct ChatScreen: View {
                 if store.loadingMessages { ProgressView().scaleEffect(0.8).accessibilityLabel("正在同步消息") }
             }
         }
-        .onAppear { visibleLifecycle = UUID(); viewIsActive = true }
+        .onAppear { viewIsActive = true }
         .onDisappear { viewIsActive = false; visibleLifecycle = UUID(); clearDraft(); store.replaceVisible([]) }
         .onChange(of: scenePhase) {
             if $0 != .active { viewIsActive = false; visibleLifecycle = UUID(); clearDraft(); store.replaceVisible([]) }
@@ -574,7 +574,7 @@ private struct ComposerTextView: UIViewRepresentable {
         func resize(_ view: UITextView) {
             let width = view.bounds.width > 0 ? view.bounds.width : 240
             let natural = view.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height
-            let maximum = max(126, (view.font?.lineHeight ?? 22) * 5 + 20)
+            let maximum = min(160, max(126, (view.font?.lineHeight ?? 22) * 5 + 20))
             let next = min(maximum, max(42, natural))
             view.isScrollEnabled = natural > maximum
             guard abs(parent.height - next) > 0.5 else { return }

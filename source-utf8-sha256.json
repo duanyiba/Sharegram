@@ -7,7 +7,7 @@
   "BridgeChat/APIClient.swift": "92b5d60374a5b58aec9a91d767118949a74b85140853681f797091cf29a46333",
   "BridgeChat/Assets.xcassets/AppIcon.appiconset/Contents.json": "b90546375c56f7c9191aa343050e304e9082e0bfbfd6f03164db8abeae00278a",
   "BridgeChat/Assets.xcassets/Contents.json": "e8e8ef4b27126d62305af321d12a6e64b866ca0b160f0f83efae90111f0ee576",
-  "BridgeChat/BridgeChatApp.swift": "d3bc9e60449e5077f3ad48d73d6bef0a51209c518b9be1ee35f4ec4e5f9107c5",
+  "BridgeChat/BridgeChatApp.swift": "0c5ed70ecd30fb85977ee35014b4c41c28ffd1037b75f52d10d1e560a4f6c2ef",
   "BridgeChat/Info.plist": "8e913bd519ea8ae21e4e933f73ba4a0b0ba540809814827d1f35c582930a72ab",
   "BridgeChat/SessionStore.swift": "f40d1de25ff7c8e77ef18170dd8578396c83c57a19eb055d5d59770db88ecc3e",
   "BridgeChat/TokenVault.swift": "b46f86c9fcacf575b8d4bc661263d17a9df2ecf9e1ee11c5afa62b5b119c5900",
