@@ -7,6 +7,11 @@ if [[ "$(uname -s)" != Darwin ]]; then
 fi
 command -v xcodebuild >/dev/null
 command -v python3 >/dev/null
+if [[ -n "${GITHUB_SHA:-}" ]]; then
+  python3 verify-encoding.py --require-manifest
+else
+  python3 verify-encoding.py
+fi
 
 # Use a new build directory so a failed build cannot publish an old IPA.
 mkdir -p build
@@ -42,6 +47,15 @@ ipa="$artifact_dir/BridgeChat-$version-unsigned.ipa"
 ditto "$app" "$build_root/package/Payload/BridgeChat.app"
 ditto -c -k --norsrc --keepParent "$build_root/package/Payload" "$ipa"
 python3 verify-unsigned-ipa.py "$ipa" > "$artifact_dir/ipa-validation.json"
+python3 - "$ipa" <<'PY'
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1]) as archive:
+    executable = archive.read('Payload/BridgeChat.app/BridgeChat')
+    for phrase in ('欢迎回来', '登录', '用户名', '激活使用权限', '你的会话'):
+        if phrase.encode('utf-8') not in executable:
+            raise SystemExit('Built app is missing Chinese UI text: ' + ascii(phrase))
+print('Built app Chinese UTF-8 text verified.')
+PY
 (cd "$artifact_dir" && shasum -a 256 "$(basename "$ipa")" > "$(basename "$ipa").sha256")
 cp "$build_root/xcode-version.txt" "$artifact_dir/xcode-version.txt"
 if [[ -n "${GITHUB_SHA:-}" ]]; then

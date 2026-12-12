@@ -10,6 +10,10 @@ on:
       - 'BridgeChat.xcodeproj/**'
       - 'build-unsigned.sh'
       - 'verify-unsigned-ipa.py'
+      - 'verify-encoding.py'
+      - 'source-utf8-sha256.json'
+      - 'capture-preview.sh'
+      - 'verify-preview.swift'
       - '.github/workflows/ios-unsigned.yml'
 
 permissions:
@@ -22,7 +26,7 @@ concurrency:
 jobs:
   build:
     runs-on: macos-15
-    timeout-minutes: 25
+    timeout-minutes: 30
     steps:
       - name: Check out source
         uses: actions/checkout@v6
@@ -37,7 +41,19 @@ jobs:
           else
             bash build-unsigned.sh
           fi
+      - name: Verify Chinese rendering on iPhone simulator
+        shell: bash
+        env:
+          ARTIFACT_DIR: ${{ steps.build.outputs.artifact_dir }}
+          BUILD_ROOT: ${{ steps.build.outputs.build_root }}
+        run: |
+          if [[ -f ios/capture-preview.sh ]]; then
+            bash ios/capture-preview.sh "$ARTIFACT_DIR" "$BUILD_ROOT"
+          else
+            bash capture-preview.sh "$ARTIFACT_DIR" "$BUILD_ROOT"
+          fi
       - name: Upload unsigned IPA and validation
+        if: always() && steps.build.outputs.artifact_dir != ''
         uses: actions/upload-artifact@v4
         with:
           name: BridgeChat-iOS-unsigned-${{ github.run_number }}-${{ github.run_attempt }}
@@ -53,5 +69,6 @@ jobs:
           path: |
             ${{ steps.build.outputs.build_root }}/xcodebuild.log
             ${{ steps.build.outputs.build_root }}/xcode-version.txt
+            ${{ steps.build.outputs.build_root }}/simulator-build.log
           if-no-files-found: warn
           retention-days: 7

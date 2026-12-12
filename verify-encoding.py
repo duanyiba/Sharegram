@@ -1,0 +1,32 @@
+"""Reject damaged source text before it becomes a signed or unsigned iOS app."""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+
+parser = argparse.ArgumentParser()
+parser.add_argument('--require-manifest', action='store_true')
+args = parser.parse_args()
+root = Path(__file__).resolve().parent
+manifest = root / 'source-utf8-sha256.json'
+if args.require_manifest and not manifest.is_file():
+    raise SystemExit('Missing UTF-8 source hash manifest; regenerate with prepare_ios_upload.py.')
+verified = 0
+if manifest.is_file():
+    for name, expected in json.loads(manifest.read_text(encoding='utf-8')).items():
+        file = root / name
+        if not file.resolve().is_relative_to(root) or not file.is_file():
+            raise SystemExit('Invalid or missing source path: ' + name)
+        text = file.read_text(encoding='utf-8')
+        if hashlib.sha256(text.replace('\r\n', '\n').encode('utf-8')).hexdigest() != expected:
+            raise SystemExit('Source content changed during transfer: ' + name)
+        verified += 1
+for file in (root / 'BridgeChat').glob('*.swift'):
+    text = file.read_text(encoding='utf-8')
+    if '\ufffd' in text:
+        raise SystemExit('Damaged Unicode replacement characters in: ' + file.name)
+ui = (root / 'BridgeChat/BridgeChatApp.swift').read_text(encoding='utf-8')
+for expected in ('欢迎回来', '登录', '用户名', '激活使用权限', '你的会话'):
+    if expected not in ui:
+        raise SystemExit('Missing expected Chinese UI text: ' + ascii(expected))
+print(json.dumps({'ok': True, 'manifest_files_verified': verified, 'chinese_ui_text_verified': True}))

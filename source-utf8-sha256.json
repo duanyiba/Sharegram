@@ -1,0 +1,22 @@
+{
+  ".gitattributes": "49368efa7d9db2c8e751971bf72ffad853855d3479cecf15ad4b25f3ef7fa292",
+  ".github/workflows/ios-unsigned.yml": "9a45655a34d4d0ca345077d407eb207421e9a3dd99600341d5628e28e7d242c6",
+  ".gitignore": "770b7750230138017f7bb05e88a757c52e0bb60438749647e5732883489eb3d6",
+  "BridgeChat.xcodeproj/project.pbxproj": "39e9e0e337df69d54605c7314357e3f6f188bf2fcd3b65987d57193e64a252f6",
+  "BridgeChat.xcodeproj/xcshareddata/xcschemes/BridgeChat.xcscheme": "42d319e59da06723a7f2aadbe3dfeda0106d6ff96d316b449ab5983f7366f7da",
+  "BridgeChat/APIClient.swift": "6014cfce6f4a0f456b8546e7d8b0efdcf56aa0e0dc075424230fffba4c309390",
+  "BridgeChat/Assets.xcassets/AppIcon.appiconset/Contents.json": "b90546375c56f7c9191aa343050e304e9082e0bfbfd6f03164db8abeae00278a",
+  "BridgeChat/Assets.xcassets/Contents.json": "e8e8ef4b27126d62305af321d12a6e64b866ca0b160f0f83efae90111f0ee576",
+  "BridgeChat/BridgeChatApp.swift": "9f97b9d90688a061ddb814f41676ed3e12ce9639d04dea9d65e412c9c64f21b9",
+  "BridgeChat/Info.plist": "8e913bd519ea8ae21e4e933f73ba4a0b0ba540809814827d1f35c582930a72ab",
+  "BridgeChat/SessionStore.swift": "613f7c05f03c0455d8cb1fbe1679ea4842cc7342de7b04013278ca65b5bb18a3",
+  "BridgeChat/TokenVault.swift": "b46f86c9fcacf575b8d4bc661263d17a9df2ecf9e1ee11c5afa62b5b119c5900",
+  "ExportOptions.plist.example": "8ccb221c30e2bf34b18d29eb3b79e3610f40cf2d22275fd30bbc4b509813ab2d",
+  "README.md": "2dcf3532e12767af760d4ec1e7cf097ac86471c9e5853050f97c45a253c76cba",
+  "build-unsigned.sh": "db31465f339ac24791374049ecca7a1caa2826585bd9a4e8bc1c058463ab6879",
+  "capture-preview.sh": "d2df01e9eb5782c71d84504c9f77ec9e6287ceeda0f313070c810e7f5f23ead8",
+  "macbuild.sh": "8c7b3ced17ba1b5069d583a12b22e1da0c5cbe23615b17589a96fd0c11376161",
+  "verify-encoding.py": "a65d95a7d274d398a4879bc57500a34df67df4de590efb8a6437cf5778631d77",
+  "verify-preview.swift": "4aac5ca93360e4148ee03c30c77710e3211a1467fe27948f06417273a3e89e71",
+  "verify-unsigned-ipa.py": "345f0f24e712b92e189422b9ff4d50550b12fe41439adf5fbbe44f0dece998dd"
+}
