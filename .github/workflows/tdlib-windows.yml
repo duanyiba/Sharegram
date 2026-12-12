@@ -1,0 +1,70 @@
+name: Build verified Windows TDLib runtime
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/tdlib-windows.yml'
+      - 'build-tools/tdlib-package.py'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tdlib-windows
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: tdlib/td
+          ref: ba53e6aefe05047ca11c476bfad519c5d580e7d5
+          path: td-source
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: microsoft/vcpkg
+          ref: eeea3b495f0a87a93726db1c63c729668c71dda4
+          path: vcpkg-source
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+          architecture: x64
+      - name: Build pinned dependencies
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & ./vcpkg-source/bootstrap-vcpkg.bat -disableMetrics
+          if ($LASTEXITCODE) { throw 'vcpkg bootstrap failed' }
+          & ./vcpkg-source/vcpkg.exe install openssl:x64-windows-static zlib:x64-windows-static gperf:x64-windows --disable-metrics
+          if ($LASTEXITCODE) { throw 'vcpkg dependencies failed' }
+      - name: Compile TDLib JSON DLL
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:PATH = "$PWD/vcpkg-source/installed/x64-windows/tools/gperf;$env:PATH"
+          cmake -S td-source -B td-build -G 'Visual Studio 17 2022' -A x64 "-DCMAKE_TOOLCHAIN_FILE=$PWD/vcpkg-source/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows-static -DCMAKE_POLICY_DEFAULT_CMP0091=NEW -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded -DOPENSSL_USE_STATIC_LIBS=TRUE -DTD_ENABLE_LTO=OFF -DTD_ENABLE_PCH=ON -DTD_INSTALL_STATIC_LIBRARIES=OFF
+          if ($LASTEXITCODE) { throw 'TDLib configure failed' }
+          cmake --build td-build --config Release --target tdjson --parallel 2
+          if ($LASTEXITCODE) { throw 'TDLib build failed' }
+      - name: Check native library and package runtime
+        run: |
+          python build-tools/tdlib-package.py --dll td-build/Release/tdjson.dll --source td-source --vcpkg vcpkg-source --output td-artifacts
+          if ($LASTEXITCODE) { throw 'TDLib validation failed' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BridgeChat-TDLib-windows-x64
+          path: td-artifacts/*
+          if-no-files-found: error
+          retention-days: 30
+
