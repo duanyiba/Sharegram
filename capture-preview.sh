@@ -16,11 +16,23 @@ xcrun simctl list devicetypes -j > "$build_root/simulator-types.json"
 xcrun simctl help ui > "$build_root/simctl-ui-help.txt" 2>&1
 touch "$build_root/preview-created-devices.txt"
 cleanup() {
-  while IFS= read -r created; do
-    [[ -n "$created" ]] || continue
-    xcrun simctl shutdown "$created" >/dev/null 2>&1 || true
-    xcrun simctl delete "$created" >/dev/null 2>&1 || true
-  done < "$build_root/preview-created-devices.txt"
+  python3 - "$build_root" <<'PY'
+from pathlib import Path
+import json, subprocess, sys
+root = Path(sys.argv[1])
+results = []
+for device in dict.fromkeys((root/'preview-created-devices.txt').read_text().splitlines()):
+    if not device:
+        continue
+    for action in ('shutdown', 'delete'):
+        try:
+            result = subprocess.run(['xcrun', 'simctl', action, device], capture_output=True, text=True, timeout=60)
+            results.append({'device': device, 'action': action, 'returncode': result.returncode,
+                            'stderr': result.stderr[-2000:]})
+        except subprocess.TimeoutExpired:
+            results.append({'device': device, 'action': action, 'timeout_seconds': 60})
+(root/'preview-cleanup.json').write_text(json.dumps(results, indent=2), encoding='utf-8')
+PY
 }
 trap cleanup EXIT
 
@@ -91,10 +103,10 @@ def create(role, candidates):
             subprocess.run(['xcrun', 'simctl', 'bootstatus', device, '-b'], check=True, text=True, capture_output=True, timeout=150)
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
             attempts.append(record(role, name, 'could_not_boot', stage, error))
-            subprocess.run(['xcrun', 'simctl', 'shutdown', device], capture_output=True, timeout=30)
-            subprocess.run(['xcrun', 'simctl', 'delete', device], capture_output=True, timeout=30)
+            # Owned failed devices are cleaned by the bounded EXIT handler.
             continue
-        subprocess.run(['xcrun', 'simctl', 'shutdown', device], check=True, capture_output=True, timeout=30)
+        # Keep this verified device booted for installation and every capture.
+        # Repeated shutdown/boot cycles can hang CoreSimulator on hosted runners.
         record(role, name, 'selected', 'bootstatus')
         return {'udid': device, 'name': name, 'device_type': phones[name]['identifier'],
                 'runtime': runtime['identifier'], 'runtime_version': runtime['version'], 'attempts': attempts}
@@ -120,15 +132,12 @@ PY
 standard="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["standard"]["udid"])' "$build_root/simulator-selection.json")"
 compact="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["compact"]["udid"])' "$build_root/simulator-selection.json")"
 for device in "$standard" "$compact"; do
-  xcrun simctl boot "$device"
   xcrun simctl bootstatus "$device" -b
   xcrun simctl install "$device" "$build_root/SimulatorData/Build/Products/Debug-iphonesimulator/BridgeChat.app"
-  xcrun simctl shutdown "$device"
 done
 
 capture() {
   local device="$1" role="$2" case_name="$3" appearance="$4" content_size="$5"
-  xcrun simctl boot "$device" >/dev/null 2>&1 || true
   xcrun simctl bootstatus "$device" -b
   xcrun simctl status_bar "$device" override --time '9:41' --dataNetwork wifi --wifiMode active --wifiBars 3 --batteryState charged --batteryLevel 100
   xcrun simctl ui "$device" appearance "$appearance"
@@ -158,7 +167,6 @@ if row['actual_appearance'] != appearance or row['actual_content_size'] != size:
 with (root/'preview-cases.jsonl').open('a', encoding='utf-8') as output:
     output.write(json.dumps(row, ensure_ascii=False)+'\n')
 PY
-  xcrun simctl shutdown "$device"
 }
 
 capture "$standard" standard light light large

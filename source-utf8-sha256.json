@@ -15,7 +15,7 @@
   "README.md": "3d0be6fd40520daae7655301c4dcbace674dafe1abee16fd2773d3ac52898d94",
   "build-unsigned.sh": "b74a085bbd14de136db3b88891c08e36f629c99a653d88d724818a6efd2ecee7",
   "capture-authenticated-preview.sh": "818f9d40bb4e0634377a64c93114ac572ed74f5f6667e7f57c938ee90ed7e43a",
-  "capture-preview.sh": "9b57ad9a4ee2b6c4f3e2e7fbeabdaf66451e39a5d5382ec81b2c29644b9fb2cb",
+  "capture-preview.sh": "181cf9f94b466c45cc80001397f1cf05f20536750c3e26aeb91434df6b907feb",
   "macbuild.sh": "8c7b3ced17ba1b5069d583a12b22e1da0c5cbe23615b17589a96fd0c11376161",
   "tests/service-state/main.swift": "736bef81b780ec9a02a703c065729545df4f62bd2770e6081cd5d4889fe52ba4",
   "tests/session/SessionChecks.swift": "da86c8139cf0b9d4a0a1e9eaec22020cbf5303a0a03390834f40fcc420a8effa",
