@@ -47,6 +47,21 @@ struct AuthReply: Decodable {
     let user: PlatformUser?
     let server_time: Double?
     let expires_at: Double?
+
+    var canChat: Bool { mode == "telegram" && state == "ready" && user?.account_id != nil }
+    var canActivate: Bool { mode == "telegram" && state == "unassigned" && user?.account_id == nil }
+    var waitingTitle: String {
+        if mode != "telegram" || state == "unconfigured" { return "等待服务器配置" }
+        if canActivate { return "激活使用权限" }
+        return "等待账号就绪"
+    }
+    var waitingDetail: String {
+        if mode != "telegram" || state == "unconfigured" {
+            return "服务器尚未启用真实 Telegram 服务，请等待管理员完成后台配置后刷新。"
+        }
+        if canActivate { return "输入管理员提供的激活码，成功后会为你分配可用账号。" }
+        return detail ?? "账号尚未准备完成，请等待管理员处理后刷新。"
+    }
 }
 struct Chat: Decodable, Identifiable {
     let id: String

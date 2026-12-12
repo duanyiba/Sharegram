@@ -1,10 +1,12 @@
 # BridgeChat iOS 用户客户端
 
-原生 SwiftUI 工程，目标 iOS 15 或更高，Bundle ID 为 `app.bridgechat.ios`，版本 `0.3.0`，Build `7`。用户接口固定为 `http://203.91.74.14:9979`，不提供地址填写或切换入口。只提供用户注册、登录、激活码兑换、会话和文字聊天；没有后台管理界面，也不要求手机端输入 Telegram 手机号、验证码或两步验证密码。
+原生 SwiftUI 工程，目标 iOS 15 或更高，Bundle ID 为 `app.bridgechat.ios`，版本 `0.3.1`，Build `8`。用户接口固定为 `http://203.91.74.14:9979`，不提供地址填写或切换入口。只提供用户注册、登录、激活码兑换、会话和文字聊天；没有后台管理界面，也不要求手机端输入 Telegram 手机号、验证码或两步验证密码。
+
+0.3.1 仅接受明确的真实 Telegram 服务就绪状态进入聊天。服务器未配置、旧服务器模拟状态或缺少模式时，显示“等待服务器配置”，不提供激活或聊天入口；已分配账号尚未授权则显示“等待账号就绪”。只有真实服务的未分配用户能提交激活码。离开就绪状态清空聊天及待发送内容；每次消息请求前后均检查状态，防止旧响应重新填回消息。等待页保留刷新与退出。
 
 此工程提供两种构建入口：GitHub Actions / Mac 上生成**未签名真机 IPA**，以及自行配置证书后导出已签名 IPA。未签名产物需要你使用自己的证书及匹配的描述文件签名后才能安装。构建成功与否以 Actions 的实际运行和产物校验结果为准；真机功能仍需安装后验收。
 
-2026-12-09 首次云端构建已通过：Xcode 16.4、iPhoneOS SDK 18.5、Release/arm64，版本 `0.2.0` / Build `2`。下载产物已在 Windows 再次通过包结构、可执行权限、Mach-O 真机架构及 SHA-256 校验。[首次成功构建记录](https://github.com/duanyiba/Sharegram/actions/runs/48322574530)。这不代表签名、安装或真机功能测试已经完成。
+2026-12-12 的 `0.3.0` / Build `7` 已通过 [GitHub Actions 构建与中文显示检查](https://github.com/duanyiba/Sharegram/actions/runs/48925071789)：Xcode 16.4、iPhoneOS SDK 18.5、Release/arm64。已修复 Windows 上传源码时的编码损坏，重做登录、激活、会话和聊天界面。下载产物通过包结构、可执行权限、真机架构及 SHA-256 校验；iPhone 模拟器截图及 OCR 已确认登录页中文正常。尚未完成证书签名或真机安装测试。
 
 ## GitHub Actions 生成未签名 IPA
 
@@ -12,7 +14,7 @@
 
 1. 推送工程到 `main`，或在 Actions → **Build unsigned iOS IPA** 中选择 **Run workflow**。
 2. 等待任务成功，在运行页面下载 `BridgeChat-iOS-unsigned-运行序号-尝试次数` artifact（首次构建的名称没有尝试次数后缀）。
-3. 解压 artifact，获得 `BridgeChat-0.3.0-unsigned.ipa`、SHA-256 文件、IPA 校验报告和 Xcode 版本记录。
+3. 解压 artifact，获得 `BridgeChat-0.3.1-unsigned.ipa`、SHA-256 文件、IPA 校验报告、Xcode 版本记录，以及中文登录页截图和 OCR 结果。
 4. 使用自己的签名工具对 IPA 签名，并配置匹配 Bundle ID 的描述文件，然后安装。
 
 `build-unsigned.sh` 使用 Release、iPhoneOS SDK、`arm64` 架构 Archive，在关闭代码签名后将真实 `.app` 打包到 `Payload/BridgeChat.app`。`verify-unsigned-ipa.py` 检查平台、Mach-O 可执行文件、权限和版本，避免误交付模拟器包或源码压缩包。未签名 IPA 不可直接上传到要求签名的服务器安装发布入口，签名完成后再发布。
@@ -24,6 +26,10 @@ bash build-unsigned.sh
 ```
 
 输出位于 `build/unsigned.随机字符/artifacts/`，每次使用独立目录。Windows 可运行 `python verify-unsigned-ipa.py 文件.ipa` 复核下载产物，不能执行 Xcode 构建。
+
+上传源码必须保持 UTF-8；Windows 管道使用 ASCII 转义 JSON，避免本机 GBK 代码页损坏中文。`source-utf8-sha256.json` 记录文本文件的 UTF-8 摘要，CI 在编译前运行 `verify-encoding.py --require-manifest`，构建后启动模拟器检查实际中文显示。修改源码后应同步重新生成摘要清单，不能沿用旧摘要。
+
+构建脚本还会编译执行 `tests/service-state/main.swift`，以真实 JSON 解码响应验证 28 组服务状态，防止旧模拟状态或缺失账号的响应获得聊天/激活权限。此检查与模拟器显示测试均不替代真实 Telegram 联调。
 
 ## 打开并运行
 
@@ -82,7 +88,7 @@ IPA 打包和后台发布由整个项目的升级工具处理。本 iOS 工程�
 
 Release 真机架构 Archive 和未签名 IPA 结构检查已通过；以下真机验收尚未完成：
 
-1. 配置实际证书与描述文件完成签名，在适用的真机安装启动；模拟器测试尚未执行。
+1. 配置实际证书与描述文件完成签名，在适用的真机安装启动；已完成的模拟器检查仅覆盖启动和登录页中文显示。
 2. 验证注册、错误密码、无空闲账号、激活成功及同一个激活码重复兑换。
 3. 管理员停用用户或撤销激活后，确认 App 收到 401 并清空私密界面。
 4. 使用短时长测试激活码，验证前台、后台后返回、断网及重启后的到期行为。

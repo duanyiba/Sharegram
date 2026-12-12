@@ -23,6 +23,10 @@ if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
   printf 'build_root=%s\n' "$build_root" >> "$GITHUB_OUTPUT"
 fi
 
+# Execute state policy against decoded server responses before creating an IPA.
+xcrun swiftc BridgeChat/APIClient.swift tests/service-state/main.swift -o "$build_root/service-state-check"
+"$build_root/service-state-check" | tee "$artifact_dir/service-state-validation.txt"
+
 xcodebuild -version | tee "$build_root/xcode-version.txt"
 xcodebuild archive \
   -project BridgeChat.xcodeproj -scheme BridgeChat -configuration Release \

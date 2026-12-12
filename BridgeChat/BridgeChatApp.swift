@@ -135,23 +135,26 @@ struct ActivationScreen: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 24) {
                     ChatMark(size: 60)
-                    Text("就差最后一步").font(.largeTitle.bold()).foregroundColor(ChatTheme.ink)
-                    Text("你好，\(store.auth?.user?.username ?? "")。激活后，我们会为你分配可用账号。").font(.subheadline).foregroundColor(.secondary)
+                    Text(store.auth?.waitingTitle ?? "正在确认账号状态").font(.largeTitle.bold()).foregroundColor(ChatTheme.ink)
+                    Text("你好，\(store.auth?.user?.username ?? "")。你的桥聊账号已登录。").font(.subheadline).foregroundColor(.secondary)
                     VStack(alignment: .leading, spacing: 18) {
-                        Label("激活使用权限", systemImage: "key.fill").font(.headline)
-                        SecureField("输入管理员提供的激活码", text: $key).inputSurface()
-                            .textInputAutocapitalization(.never).autocorrectionDisabledCompat()
-                        if let detail = store.auth?.detail { Text(detail).font(.caption).foregroundColor(.secondary) }
+                        Label(store.auth?.canActivate == true ? "激活使用权限" : "服务准备状态", systemImage: store.auth?.canActivate == true ? "key.fill" : "clock").font(.headline)
+                        Text(store.auth?.waitingDetail ?? "正在等待服务器确认，请稍后刷新。").font(.subheadline).foregroundColor(.secondary)
+                        if store.auth?.canActivate == true {
+                            SecureField("输入管理员提供的激活码", text: $key).inputSurface()
+                                .textInputAutocapitalization(.never).autocorrectionDisabledCompat()
+                            Button { Task { await store.activate(key); if store.phase == .ready { key = "" } } } label: {
+                                HStack { if store.busy { ProgressView().tint(.white) }; Text("激活并开始聊天") }
+                            }.buttonStyle(ChatPrimaryButtonStyle()).disabled(key.isEmpty || store.busy)
+                            Text("激活成功后开始计时；暂无可用账号时，激活码不会被消耗。").font(.caption).foregroundColor(.secondary)
+                        }
                         ErrorNotice()
-                        Button { Task { await store.activate(key); if store.phase == .ready { key = "" } } } label: {
-                            HStack { if store.busy { ProgressView().tint(.white) }; Text("激活并开始聊天") }
-                        }.buttonStyle(ChatPrimaryButtonStyle()).disabled(key.isEmpty || store.busy)
-                        Text("激活成功后开始计时；暂无可用账号时，激活码不会被消耗。").font(.caption).foregroundColor(.secondary)
+                        Button("刷新账号状态") { key = ""; Task { await store.refreshStatus() } }.disabled(store.busy)
                     }.padding(22).cardSurface()
                     Button("退出登录") { key = ""; Task { await store.logout() } }.font(.subheadline).frame(maxWidth: .infinity)
                 }.frame(maxWidth: 440).padding(24).frame(maxWidth: .infinity)
             }
-        }.onDisappear { key = "" }
+        }.onDisappear { key = "" }.onChange(of: store.auth?.canActivate) { if $0 != true { key = "" } }
     }
 }
 
@@ -185,7 +188,6 @@ struct ChatListScreen: View {
                         Label("有效期至 \(Date(timeIntervalSince1970: expiry).formatted(date: .abbreviated, time: .shortened))", systemImage: "clock")
                             .font(.caption).foregroundColor(ChatTheme.muted)
                     }
-                    if store.auth?.mode == "demo" { Text("演示模式 · 未连接 Telegram").font(.footnote).foregroundColor(.orange) }
                     if visibleChats.isEmpty {
                         VStack(spacing: 12) {
                             Image(systemName: "bubble.left.and.bubble.right").font(.system(size: 38)).foregroundColor(ChatTheme.accent.opacity(0.65))

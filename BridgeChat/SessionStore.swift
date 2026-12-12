@@ -94,12 +94,21 @@ import SwiftUI
     }
 
     func activate(_ key: String) async {
-        guard !busy else { return }
+        guard !busy, auth?.canActivate == true else { return }
         busy = true; defer { busy = false }
         do {
             let reply: AuthReply = try await authorized("v1/licenses/activate", method: "POST", body: ["key": key.trimmingCharacters(in: .whitespacesAndNewlines)])
             applyAuth(reply); errorMessage = nil
         } catch { errorMessage = error.localizedDescription }
+    }
+
+    func refreshStatus() async {
+        guard !busy, token != nil else { return }
+        busy = true; defer { busy = false }
+        do {
+            let reply: AuthReply = try await authorized("v1/auth")
+            applyAuth(reply); errorMessage = nil
+        } catch { if !(error is CancellationError) { errorMessage = error.localizedDescription } }
     }
 
     private func applyAuth(_ reply: AuthReply) {
@@ -118,7 +127,14 @@ import SwiftUI
                 if self.isExpired() { self.expire() }
             }
         } else { deadline = nil; expiryTask?.cancel(); expiryTask = nil }
-        phase = reply.state == "ready" ? .ready : .waiting
+        let nextPhase: Phase = reply.canChat ? .ready : .waiting
+        if nextPhase != .ready {
+            if phase == .ready { epoch += 1 }
+            chats = []; messages = []; chat = nil; hasMore = false
+            visibleIDs = []; sentReadIDs = []
+            pendingText = nil; pendingID = nil; pendingChatID = nil
+        }
+        phase = nextPhase
     }
     private func isExpired() -> Bool { deadline.map { ProcessInfo.processInfo.systemUptime >= $0 } ?? false }
     private func expire() { signOutLocal(); errorMessage = "激活有效期已结束，已退出并清除本机聊天数据。请重新登录并激活。" }
@@ -126,6 +142,8 @@ import SwiftUI
     private func authorized<T: Decodable>(_ path: String, method: String = "GET", body: [String: Any]? = nil) async throws -> T {
         if isExpired() { expire(); throw CancellationError() }
         guard let api = api, let token = token else { throw CancellationError() }
+        let chatRequest = path == "v1/chats" || path.hasPrefix("v1/chats/")
+        if chatRequest && (phase != .ready || auth?.canChat != true) { throw CancellationError() }
         let requestEpoch = epoch
         do {
             let result: T = try await api.request(path, method: method, body: body, token: token)
@@ -133,6 +151,7 @@ import SwiftUI
                 if isExpired() { expire() }
                 throw CancellationError()
             }
+            if chatRequest && (phase != .ready || auth?.canChat != true) { throw CancellationError() }
             return result
         } catch let error as APIError {
             if error.status == 401 && requestEpoch == epoch { signOutLocal() }
@@ -141,11 +160,13 @@ import SwiftUI
     }
 
     func open(_ selected: Chat) {
+        guard phase == .ready, auth?.canChat == true else { return }
         chat = selected; messages = []; messageLimit = 50; visibleIDs = []; sentReadIDs = []
         Task { do { try await refreshMessages() } catch { errorMessage = error.localizedDescription } }
     }
     func back() { chat = nil; messages = []; visibleIDs = []; sentReadIDs = [] }
     func loadMore() async {
+        guard phase == .ready, auth?.canChat == true else { return }
         messageLimit = min(200, messageLimit + 50)
         do { try await refreshMessages() } catch { errorMessage = error.localizedDescription }
     }
@@ -154,7 +175,7 @@ import SwiftUI
         return "v1/chats/" + id
     }
     private func refreshMessages() async throws {
-        guard let selected = chat else { return }
+        guard phase == .ready, auth?.canChat == true, let selected = chat else { return }
         let result: MessagesReply = try await authorized(try chatPath(selected.id) + "/messages?limit=\(messageLimit)")
         guard chat?.id == selected.id else { return }
         // Replace the authoritative window so edits/deletions cannot linger in an old page.
@@ -170,7 +191,7 @@ import SwiftUI
     }
     func replaceVisible(_ ids: Set<String>) { visibleIDs = ids }
     func send(_ text: String) async -> Bool {
-        guard !busy, let selected = chat, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+        guard !busy, phase == .ready, auth?.canChat == true, let selected = chat, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               text.utf16.count <= 4096 else { return false }
         busy = true; defer { busy = false }
         if pendingText != text || pendingChatID != selected.id || pendingID == nil {
