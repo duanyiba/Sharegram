@@ -2,7 +2,7 @@ import Foundation
 
 /// Deployment configuration is compiled into the app, never restored from user preferences.
 enum AppEndpoint {
-    static let address = "http://203.91.74.14:9979"
+    static let address = "http://121.41.81.99:9979"
 
     static func url() throws -> URL {
         guard let parts = URLComponents(string: address),
@@ -10,7 +10,7 @@ enum AppEndpoint {
               let host = parts.host, !host.isEmpty,
               parts.user == nil, parts.password == nil, parts.query == nil, parts.fragment == nil,
               let value = parts.url else {
-            throw APIError(status: 0, message: "服务连接配置异常，请联系管理员更新客户端。")
+            throw APIError(status: 0, message: "�������������쳣������ϵ����Ա���¿ͻ��ˡ�")
         }
         return value
     }
@@ -126,7 +126,7 @@ final class APIClient: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
             : baseURL.path.trimmingCharacters(in: CharacterSet(charactersIn: "/")).withLeadingSlash + "/" + String(parts[0])
         components.percentEncodedQuery = parts.count > 1 ? String(parts[1]) : nil
         guard let url = components.url, AppEndpoint.permits(url) else {
-            throw APIError(status: 0, message: "服务连接配置异常，请联系管理员。")
+            throw APIError(status: 0, message: "�������������쳣������ϵ����Ա��")
         }
         var request = URLRequest(url: url)
         request.httpMethod = method
@@ -138,12 +138,12 @@ final class APIClient: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
         }
         let session = try sessionForRequest()
         let (data, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse else { throw APIError(status: 0, message: "服务器响应无效。") }
+        guard let http = response as? HTTPURLResponse else { throw APIError(status: 0, message: "��������Ӧ��Ч��") }
         guard (200..<300).contains(http.statusCode) else {
             let detail = try? JSONDecoder().decode(ErrorEnvelope.self, from: data)
-            throw APIError(status: http.statusCode, message: detail?.error.message ?? "服务器请求失败（\(http.statusCode)）。")
+            throw APIError(status: http.statusCode, message: detail?.error.message ?? "����������ʧ�ܣ�\(http.statusCode)����")
         }
-        guard data.count <= 2 * 1024 * 1024 else { throw APIError(status: 0, message: "服务器响应过大。") }
+        guard data.count <= 2 * 1024 * 1024 else { throw APIError(status: 0, message: "��������Ӧ����") }
         return try JSONDecoder().decode(T.self, from: data)
     }
 

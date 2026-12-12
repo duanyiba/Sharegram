@@ -15,7 +15,7 @@
   <!-- iOS 15/16 allow IP loads by default; iOS 17+ supports this exact-IP exception.
        APIClient additionally enforces the compiled scheme, host and port. -->
   <key>NSExceptionDomains</key><dict>
-    <key>203.91.74.14</key><dict>
+    <key>121.41.81.99</key><dict>
       <key>NSExceptionAllowsInsecureHTTPLoads</key><true/>
       <key>NSIncludesSubdomains</key><false/>
     </dict>

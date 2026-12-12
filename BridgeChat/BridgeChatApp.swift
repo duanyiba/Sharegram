@@ -28,9 +28,9 @@ struct RootScreen: View {
                 case .signedOut: LoginScreen()
                 case .validating:
                     VStack(spacing: 20) {
-                        ProgressView("正在验证登录及有效期…")
+                        ProgressView("������֤��¼����Ч�ڡ�")
                         if let error = store.errorMessage { Text(error).foregroundColor(.red).font(.footnote) }
-                        Button("退出登录") { Task { await store.logout() } }
+                        Button("�˳���¼") { Task { await store.logout() } }
                     }.padding()
                 case .waiting: ActivationScreen()
                 case .ready:
@@ -66,21 +66,21 @@ struct LoginScreen: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 Image(systemName: "bubble.left.and.bubble.right.fill").font(.system(size: 50)).foregroundColor(.blue)
-                Text("你的消息，随身连接").font(.title.bold())
-                Text("这是使用 Telegram API 的第三方客户端。使用本系统账号登录；Telegram 账号由服务器管理。").font(.subheadline).foregroundColor(.secondary)
-                Picker("账号操作", selection: $register) { Text("登录").tag(false); Text("注册").tag(true) }.pickerStyle(.segmented)
-                TextField("用户名（3–32 位字母、数字、下划线）", text: $username).textContentType(.username)
+                Text("�����Ϣ����������").font(.title.bold())
+                Text("����ʹ�� Telegram API �ĵ������ͻ��ˡ�ʹ�ñ�ϵͳ�˺ŵ�¼��Telegram �˺��ɷ�����������").font(.subheadline).foregroundColor(.secondary)
+                Picker("�˺Ų���", selection: $register) { Text("��¼").tag(false); Text("ע��").tag(true) }.pickerStyle(.segmented)
+                TextField("�û�����3�C32 λ��ĸ�����֡��»��ߣ�", text: $username).textContentType(.username)
                     .textInputAutocapitalization(.never).autocorrectionDisabledCompat()
-                SecureField("密码（至少 12 位）", text: $password).textContentType(register ? .newPassword : .password)
-                Toggle("我了解服务器会保管账号会话并处理转发的消息", isOn: $consent).font(.footnote)
+                SecureField("���루���� 12 λ��", text: $password).textContentType(register ? .newPassword : .password)
+                Toggle("���˽�������ᱣ���˺ŻỰ������ת������Ϣ", isOn: $consent).font(.footnote)
                 ErrorNotice()
                 Button {
                     let submittedPassword = password
                     password = ""
                     Task { await store.login(username: username, password: submittedPassword, register: register) }
-                } label: { HStack { Spacer(); if store.busy { ProgressView().tint(.white) }; Text(register ? "注册并登录" : "登录"); Spacer() }.padding(8) }
+                } label: { HStack { Spacer(); if store.busy { ProgressView().tint(.white) }; Text(register ? "ע�Ტ��¼" : "��¼"); Spacer() }.padding(8) }
                     .buttonStyle(.borderedProminent).disabled(!consent || store.busy)
-                Text("注册后输入管理员提供的激活码。激活成功才会分配账号并开始计时。").font(.footnote).foregroundColor(.secondary)
+                Text("ע����������Ա�ṩ�ļ����롣����ɹ��Ż�����˺Ų���ʼ��ʱ��").font(.footnote).foregroundColor(.secondary)
             }.textFieldStyle(.roundedBorder).padding(24)
         }.onDisappear { password = "" }
     }
@@ -92,15 +92,15 @@ struct ActivationScreen: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 22) {
             Image(systemName: "key.fill").font(.system(size: 44)).foregroundColor(.blue)
-            Text("激活你的使用权限").font(.title2.bold())
-            Text("\(store.auth?.user?.username ?? "")，输入管理员提供的激活码后，系统会分配空闲账号并开始计时。").foregroundColor(.secondary)
+            Text("�������ʹ��Ȩ��").font(.title2.bold())
+            Text("\(store.auth?.user?.username ?? "")���������Ա�ṩ�ļ������ϵͳ���������˺Ų���ʼ��ʱ��").foregroundColor(.secondary)
             if let detail = store.auth?.detail { Text(detail).font(.footnote) }
-            SecureField("激活码", text: $key).textFieldStyle(.roundedBorder)
-            Button("激活") { Task { await store.activate(key); if store.phase == .ready { key = "" } } }
+            SecureField("������", text: $key).textFieldStyle(.roundedBorder)
+            Button("����") { Task { await store.activate(key); if store.phase == .ready { key = "" } } }
                 .buttonStyle(.borderedProminent).disabled(key.isEmpty || store.busy)
             ErrorNotice()
             Spacer()
-            Button("退出登录") { key = ""; Task { await store.logout() } }
+            Button("�˳���¼") { key = ""; Task { await store.logout() } }
         }.padding(24).onDisappear { key = "" }
     }
 }
@@ -112,12 +112,12 @@ struct ChatListScreen: View {
         List {
             Section {
                 if let expiry = store.auth?.expires_at ?? store.auth?.user?.license_expires_at {
-                    Label("有效期至 \(Date(timeIntervalSince1970: expiry).formatted(date: .abbreviated, time: .shortened))", systemImage: "clock").font(.footnote)
+                    Label("��Ч���� \(Date(timeIntervalSince1970: expiry).formatted(date: .abbreviated, time: .shortened))", systemImage: "clock").font(.footnote)
                 }
-                if store.auth?.mode == "demo" { Text("演示模式 · 未连接 Telegram").font(.footnote).foregroundColor(.orange) }
+                if store.auth?.mode == "demo" { Text("��ʾģʽ �� δ���� Telegram").font(.footnote).foregroundColor(.orange) }
             }
-            Section("会话") {
-                if store.chats.isEmpty { Text("暂无会话，正在等待同步。").foregroundColor(.secondary) }
+            Section("�Ự") {
+                if store.chats.isEmpty { Text("���޻Ự�����ڵȴ�ͬ����").foregroundColor(.secondary) }
                 ForEach(store.chats) { chat in
                     Button { store.open(chat) } label: {
                         HStack(spacing: 14) {
@@ -153,13 +153,13 @@ struct ChatScreen: View {
                 ScrollViewReader { reader in
                     ScrollView {
                         LazyVStack(spacing: 12) {
-                            if store.hasMore { Button("加载更早消息（最多 200 条）") { Task { await store.loadMore() } }.font(.footnote) }
+                            if store.hasMore { Button("���ظ�����Ϣ����� 200 ����") { Task { await store.loadMore() } }.font(.footnote) }
                             ForEach(store.messages) { message in
                                 HStack {
                                     if message.outgoing { Spacer(minLength: 48) }
                                     VStack(alignment: .leading, spacing: 5) {
                                         Text(message.text).textSelection(.enabled)
-                                        Text(Date(timeIntervalSince1970: message.date).formatted(date: .omitted, time: .shortened) + (message.status == "pending" ? " · 发送中" : message.status == "failed" ? " · 发送失败" : ""))
+                                        Text(Date(timeIntervalSince1970: message.date).formatted(date: .omitted, time: .shortened) + (message.status == "pending" ? " �� ������" : message.status == "failed" ? " �� ����ʧ��" : ""))
                                             .font(.caption2).foregroundColor(.secondary)
                                     }.padding(12).background(message.outgoing ? Color.blue.opacity(0.14) : Color(.secondarySystemBackground)).cornerRadius(14)
                                     if !message.outgoing { Spacer(minLength: 48) }
@@ -185,14 +185,14 @@ struct ChatScreen: View {
             }
             ErrorNotice().padding(.horizontal)
             HStack(alignment: .bottom) {
-                TextField("输入文字消息", text: $text).textFieldStyle(.roundedBorder)
+                TextField("����������Ϣ", text: $text).textFieldStyle(.roundedBorder)
                 Button { let outgoing = text; Task { if await store.send(outgoing), text == outgoing { text = "" } } }
                     label: { Image(systemName: "arrow.up.circle.fill").font(.system(size: 32)) }
                     .disabled(store.busy || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }.padding(12).background(Color(.systemBackground))
         }
         .navigationTitle(chat.title)
-        .toolbar { ToolbarItem(placement: .navigationBarLeading) { Button { text = ""; store.back() } label: { Label("会话", systemImage: "chevron.left") } } }
+        .toolbar { ToolbarItem(placement: .navigationBarLeading) { Button { text = ""; store.back() } label: { Label("�Ự", systemImage: "chevron.left") } } }
         .onDisappear { text = ""; store.replaceVisible([]) }
     }
 }
@@ -205,20 +205,20 @@ struct AccountScreen: View {
     var body: some View {
         NavigationView {
             List {
-                Section("当前用户") { Text(store.auth?.user?.username ?? "") }
-                Section("版本与更新") {
-                    Text("BridgeChat \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.2.2")（\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "4")）")
-                    Button("检查签名安装包更新") { Task { await store.checkUpdate() } }
+                Section("��ǰ�û�") { Text(store.auth?.user?.username ?? "") }
+                Section("�汾�����") {
+                    Text("BridgeChat \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.2.3")��\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "5")��")
+                    Button("���ǩ����װ������") { Task { await store.checkUpdate() } }
                     if !store.updateDescription.isEmpty { Text(store.updateDescription).font(.footnote) }
-                    if store.installURL != nil { Button("打开安装页面") { confirmInstall = true } }
-                    Text("iOS 更新由有效签名证书与描述文件分发，需由你在系统中确认安装。").font(.footnote).foregroundColor(.secondary)
+                    if store.installURL != nil { Button("�򿪰�װҳ��") { confirmInstall = true } }
+                    Text("iOS ��������Чǩ��֤���������ļ��ַ�����������ϵͳ��ȷ�ϰ�װ��").font(.footnote).foregroundColor(.secondary)
                 }
-                Section { ErrorNotice(); Button("退出登录", role: .destructive) { dismiss(); Task { await store.logout() } } }
-            }.navigationTitle("账号").toolbar { ToolbarItem(placement: .navigationBarTrailing) { Button("完成") { dismiss() } } }
-                .alert("打开签名安装页面？", isPresented: $confirmInstall) {
-                    Button("取消", role: .cancel) { }
-                    Button("继续") { if let url = store.installURL { openURL(url) } }
-                } message: { Text("Safari 将打开你服务器上的安装页。是否安装仍由 iOS 系统确认。") }
+                Section { ErrorNotice(); Button("�˳���¼", role: .destructive) { dismiss(); Task { await store.logout() } } }
+            }.navigationTitle("�˺�").toolbar { ToolbarItem(placement: .navigationBarTrailing) { Button("���") { dismiss() } } }
+                .alert("��ǩ����װҳ�棿", isPresented: $confirmInstall) {
+                    Button("ȡ��", role: .cancel) { }
+                    Button("����") { if let url = store.installURL { openURL(url) } }
+                } message: { Text("Safari ������������ϵİ�װҳ���Ƿ�װ���� iOS ϵͳȷ�ϡ�") }
         }
     }
 }
