@@ -346,11 +346,6 @@ private struct VisibleFrames: PreferenceKey {
     static var defaultValue: [String: CGRect] = [:]
     static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) { value.merge(nextValue(), uniquingKeysWith: { _, last in last }) }
 }
-private struct MessageBottom: PreferenceKey {
-    static var defaultValue: CGFloat = .greatestFiniteMagnitude
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
-}
-
 struct ChatScreen: View {
     @EnvironmentObject private var store: SessionStore
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -391,9 +386,6 @@ struct ChatScreen: View {
                         }
                         Color.clear.frame(height: 1).id(bottomID)
                     }.padding(.horizontal, 12).padding(.top, 12).padding(.bottom, 6)
-                        .background(GeometryReader { geometry in
-                            Color.clear.preference(key: MessageBottom.self, value: geometry.frame(in: .named("messageViewport")).maxY)
-                        })
                 }
                 .coordinateSpace(name: "messageViewport").dismissKeyboardOnScroll()
                 .onPreferenceChange(VisibleFrames.self) { frames in
@@ -401,17 +393,25 @@ struct ChatScreen: View {
                     let firstID = visibleFrames.min { $0.value.minY < $1.value.minY }?.key
                     let incoming = Set(store.messages.filter { !$0.outgoing }.map(\.id))
                     let visible = Set(visibleFrames.keys).intersection(incoming)
+                    let lastID = store.messages.last?.id
+                    let latestIsNearBottom = lastID.map { id in
+                        frames[id].map { $0.maxY > 0 && $0.maxY <= viewport.size.height + 72 } ?? false
+                    } ?? true
                     let lifecycle = visibleLifecycle
                     Task { @MainActor in
                         guard viewIsActive, lifecycle == visibleLifecycle, scenePhase == .active,
-                              store.chat?.id == chat.id, store.auth?.canChat == true else { return }
+                              store.chat?.id == chat.id, store.auth?.canChat == true,
+                              store.messages.last?.id == lastID else { return }
+                        nearBottom = latestIsNearBottom
                         firstVisibleID = firstID
                         store.replaceVisible(visible)
                     }
                 }
-                .onPreferenceChange(MessageBottom.self) { nearBottom = $0 <= viewport.size.height + 72 }
                 .onChange(of: store.messages.last?.id) { id in
-                    guard id != nil else { return }
+                    guard id != nil else {
+                        nearBottom = true; firstVisibleID = nil; didInitialScroll = false
+                        return
+                    }
                     if !didInitialScroll || nearBottom || store.messages.last?.outgoing == true {
                         scrollToBottom(reader, animated: didInitialScroll); didInitialScroll = true
                     }
@@ -660,7 +660,8 @@ struct AccountScreen: View {
             Section {
                 Button("退出登录", role: .destructive) { confirmLogout = true }.frame(maxWidth: .infinity, minHeight: 36)
             } footer: {
-                Text("桥聊 · 使用 Telegram API 的第三方客户端").frame(maxWidth: .infinity).multilineTextAlignment(.center).padding(.top, 12)
+                Text("桥聊 · 使用 Telegram API 的第三方客户端").frame(maxWidth: .infinity).multilineTextAlignment(.center)
+                    .padding(.top, 12).padding(.bottom, 96)
             }
         }
         .listStyle(.insetGrouped).dismissKeyboardOnScroll().navigationTitle("设置").navigationBarTitleDisplayMode(.large)
