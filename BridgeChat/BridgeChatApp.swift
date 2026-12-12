@@ -207,7 +207,7 @@ struct AccountScreen: View {
             List {
                 Section("��ǰ�û�") { Text(store.auth?.user?.username ?? "") }
                 Section("�汾�����") {
-                    Text("BridgeChat \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.2.3")��\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "5")��")
+                    Text("BridgeChat \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.2.4")��\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "6")��")
                     Button("���ǩ����װ������") { Task { await store.checkUpdate() } }
                     if !store.updateDescription.isEmpty { Text(store.updateDescription).font(.footnote) }
                     if store.installURL != nil { Button("�򿪰�װҳ��") { confirmInstall = true } }
