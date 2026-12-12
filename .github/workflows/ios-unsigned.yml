@@ -59,6 +59,7 @@ jobs:
             bash capture-preview.sh "$ARTIFACT_DIR" "$BUILD_ROOT"
           fi
       - name: Capture isolated authenticated layout fixtures
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         shell: bash
         env:
           ARTIFACT_DIR: ${{ steps.build.outputs.artifact_dir }}
@@ -92,6 +93,7 @@ jobs:
             ${{ steps.build.outputs.build_root }}/simulator-selection.json
             ${{ steps.build.outputs.build_root }}/simctl-ui-help.txt
             ${{ steps.build.outputs.build_root }}/preview-cases.jsonl
+            ${{ steps.build.outputs.build_root }}/preview-ocr-build.log
             ${{ steps.build.outputs.build_root }}/fixture-build.log
           if-no-files-found: warn
           retention-days: 7

@@ -1,6 +1,6 @@
 {
   ".gitattributes": "49368efa7d9db2c8e751971bf72ffad853855d3479cecf15ad4b25f3ef7fa292",
-  ".github/workflows/ios-unsigned.yml": "b46b7f6707d2538b318465f53569a0d18f8a74e61bed36c3e0883fed942ad1bc",
+  ".github/workflows/ios-unsigned.yml": "0f1bb54c59e993390a672efa7d78bdcefb260014e924c5abfe541d9a181c5a20",
   ".gitignore": "770b7750230138017f7bb05e88a757c52e0bb60438749647e5732883489eb3d6",
   "BridgeChat.xcodeproj/project.pbxproj": "166a1a16347ea8acf04c49734764f8a1bcde645b575d6a39cbb8d9faced109d2",
   "BridgeChat.xcodeproj/xcshareddata/xcschemes/BridgeChat.xcscheme": "42d319e59da06723a7f2aadbe3dfeda0106d6ff96d316b449ab5983f7366f7da",
@@ -15,11 +15,11 @@
   "README.md": "3d0be6fd40520daae7655301c4dcbace674dafe1abee16fd2773d3ac52898d94",
   "build-unsigned.sh": "b74a085bbd14de136db3b88891c08e36f629c99a653d88d724818a6efd2ecee7",
   "capture-authenticated-preview.sh": "818f9d40bb4e0634377a64c93114ac572ed74f5f6667e7f57c938ee90ed7e43a",
-  "capture-preview.sh": "51eb4bd4f1b10fa6015cc36c34605c0da26294a98648fae2498de7c62b02e9cd",
+  "capture-preview.sh": "a131c1509db6530c8c0047d4661ed799d682fd3ee6de0908a4184756bd3d0507",
   "macbuild.sh": "8c7b3ced17ba1b5069d583a12b22e1da0c5cbe23615b17589a96fd0c11376161",
   "tests/service-state/main.swift": "736bef81b780ec9a02a703c065729545df4f62bd2770e6081cd5d4889fe52ba4",
   "tests/session/SessionChecks.swift": "da86c8139cf0b9d4a0a1e9eaec22020cbf5303a0a03390834f40fcc420a8effa",
   "verify-encoding.py": "0ffc5414518f5026b26a1ab9a0ffe6e6139cd6dd3250e59b7ea1ccd3bcbd23f3",
-  "verify-preview.swift": "e49c80bb69387fffd691d1b3fab418be7887d66fab70b031e94c3e202d3719ed",
+  "verify-preview.swift": "4e1d41b9c03bb8dbaca798405d11b1d1d8f9d12016508a45642e124c648df6e0",
   "verify-unsigned-ipa.py": "345f0f24e712b92e189422b9ff4d50550b12fe41439adf5fbbe44f0dece998dd"
 }

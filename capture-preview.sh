@@ -94,7 +94,6 @@ capture() {
   xcrun simctl launch "$device" app.bridgechat.ios -AppleLanguages '(zh-Hans)' -AppleLocale zh_CN
   sleep 4
   xcrun simctl io "$device" screenshot "$artifact_dir/ios-login-$case_name.png"
-  xcrun swift verify-preview.swift "$artifact_dir/ios-login-$case_name.png" "$case_name" > "$artifact_dir/ios-login-$case_name-ocr.json"
   python3 - "$build_root" "$artifact_dir" "$role" "$case_name" "$appearance" "$content_size" <<'PY'
 from pathlib import Path
 import json, subprocess, sys
@@ -105,8 +104,7 @@ def actual(setting):
     return subprocess.check_output(['xcrun', 'simctl', 'ui', device['udid'], setting], text=True).strip()
 row = {'case': case, 'role': role, 'device': device['name'], 'runtime': device['runtime_version'],
        'appearance': appearance, 'content_size': size, 'actual_appearance': actual('appearance'),
-       'actual_content_size': actual('content_size'), 'screenshot': f'ios-login-{case}.png',
-       'ocr': json.loads((artifacts/f'ios-login-{case}-ocr.json').read_text())}
+       'actual_content_size': actual('content_size'), 'screenshot': f'ios-login-{case}.png'}
 if row['actual_appearance'] != appearance or row['actual_content_size'] != size:
     raise SystemExit('Simulator appearance or Dynamic Type did not match the requested preview case: '+json.dumps(row))
 with (root/'preview-cases.jsonl').open('a', encoding='utf-8') as output:
@@ -120,19 +118,44 @@ capture "$standard" standard dark dark large
 capture "$compact" compact compact light large
 capture "$standard" standard large-type dark extra-extra-extra-large
 
-# Preserve the previous artifact names for existing delivery tooling.
+# Save every raw screenshot before OCR so an engine failure cannot hide other layouts.
 cp "$artifact_dir/ios-login-light.png" "$artifact_dir/ios-login-preview.png"
-cp "$artifact_dir/ios-login-light-ocr.json" "$artifact_dir/ios-login-ocr.json"
 cp "$build_root/simulator-selection.json" "$artifact_dir/simulator-selection.json"
-python3 - "$build_root/preview-cases.jsonl" "$artifact_dir/preview-validation.json" <<'PY'
-import json, sys
+xcrun swiftc verify-preview.swift -o "$build_root/verify-preview" > "$build_root/preview-ocr-build.log" 2>&1
+python3 - "$build_root" "$artifact_dir" <<'PY'
+import json, shutil, subprocess, sys
 from pathlib import Path
-cases = [json.loads(line) for line in Path(sys.argv[1]).read_text(encoding='utf-8').splitlines()]
-passed = len(cases) == 4 and all(row['ocr']['ok'] for row in cases)
+root, artifacts = map(Path, sys.argv[1:])
+cases = [json.loads(line) for line in (root/'preview-cases.jsonl').read_text(encoding='utf-8').splitlines()]
+for row in cases:
+    case = row['case']
+    output = artifacts/f'ios-login-{case}-ocr.json'
+    error_log = artifacts/f'ios-login-{case}-ocr-stderr.txt'
+    try:
+        with output.open('wb') as stdout, error_log.open('wb') as stderr:
+            result = subprocess.run([str(root/'verify-preview'), str(artifacts/row['screenshot']), case],
+                                    stdout=stdout, stderr=stderr, timeout=150)
+        row['ocr_exit_code'] = result.returncode
+        try:
+            row['ocr'] = json.loads(output.read_text(encoding='utf-8'))
+        except (ValueError, UnicodeError):
+            row['ocr'] = {'ok': False, 'case': case, 'error': 'OCR process returned no valid JSON; inspect stderr.',
+                          'exit_code': result.returncode}
+            output.write_text(json.dumps(row['ocr'], indent=2), encoding='utf-8')
+    except subprocess.TimeoutExpired:
+        row['ocr_exit_code'] = -1
+        row['ocr'] = {'ok': False, 'case': case, 'error': 'OCR process exceeded the 150-second limit.'}
+        output.write_text(json.dumps(row['ocr'], indent=2), encoding='utf-8')
+    except OSError as error:
+        row['ocr_exit_code'] = -1
+        row['ocr'] = {'ok': False, 'case': case, 'error': str(error)}
+        output.write_text(json.dumps(row['ocr'], indent=2), encoding='utf-8')
+shutil.copyfile(artifacts/'ios-login-light-ocr.json', artifacts/'ios-login-ocr.json')
+passed = len(cases) == 4 and all(row['ocr_exit_code'] == 0 and row['ocr'].get('ok') is True for row in cases)
 report = {'ok': passed, 'cases': cases,
           'scope': 'Unauthenticated native login rendering only; no Telegram credentials, chat fixtures or authentication bypass.',
           'limitations': 'OCR checks visible Chinese text and image dimensions; signed-device, interactive keyboard, authenticated chat and screen-reader checks are separate.'}
-Path(sys.argv[2]).write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding='utf-8')
+(artifacts/'preview-validation.json').write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding='utf-8')
 if not passed:
     raise SystemExit('Missing or failed native login preview case.')
 PY
