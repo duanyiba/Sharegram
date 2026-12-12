@@ -8,25 +8,131 @@ xcodebuild build -project BridgeChat.xcodeproj -scheme BridgeChat -configuration
   -derivedDataPath "$build_root/SimulatorData" CODE_SIGNING_ALLOWED=NO \
   CODE_SIGNING_REQUIRED=NO ARCHS="$(uname -m)" ONLY_ACTIVE_ARCH=YES \
   > "$build_root/simulator-build.log" 2>&1
-xcrun simctl list devices available -j > "$build_root/simulators.json"
-device="$(python3 - "$build_root/simulators.json" <<'PY'
-import json, sys
-rows = [device for runtime, devices in json.load(open(sys.argv[1]))['devices'].items()
-        if 'iOS' in runtime for device in devices if device.get('isAvailable') and device['name'].startswith('iPhone')]
-if not rows:
-    raise SystemExit('No available iPhone simulator.')
-rows.sort(key=lambda device: (device['name'] != 'iPhone 16', device['name']))
-print(rows[0]['udid'])
-PY
-)"
-cleanup() { xcrun simctl shutdown "$device" >/dev/null 2>&1 || true; }
+
+# Dedicated devices cannot inherit a signed-in session. These checks only change
+# normal locale, appearance and Dynamic Type settings, never authentication.
+xcrun simctl list runtimes -j > "$build_root/simulator-runtimes.json"
+xcrun simctl list devicetypes -j > "$build_root/simulator-types.json"
+xcrun simctl help ui > "$build_root/simctl-ui-help.txt" 2>&1
+touch "$build_root/preview-created-devices.txt"
+cleanup() {
+  while IFS= read -r created; do
+    [[ -n "$created" ]] || continue
+    xcrun simctl shutdown "$created" >/dev/null 2>&1 || true
+    xcrun simctl delete "$created" >/dev/null 2>&1 || true
+  done < "$build_root/preview-created-devices.txt"
+}
 trap cleanup EXIT
-xcrun simctl boot "$device" >/dev/null 2>&1 || true
-xcrun simctl bootstatus "$device" -b
-xcrun simctl status_bar "$device" override --time '9:41' --dataNetwork wifi --wifiMode active --wifiBars 3 --batteryState charged --batteryLevel 100
-xcrun simctl ui "$device" appearance light
-xcrun simctl install "$device" "$build_root/SimulatorData/Build/Products/Debug-iphonesimulator/BridgeChat.app"
-xcrun simctl launch "$device" app.bridgechat.ios -AppleLanguages '(zh-Hans)' -AppleLocale zh_CN
-sleep 5
-xcrun simctl io "$device" screenshot "$artifact_dir/ios-login-preview.png"
-swift verify-preview.swift "$artifact_dir/ios-login-preview.png" > "$artifact_dir/ios-login-ocr.json"
+
+python3 - "$build_root" <<'PY'
+from pathlib import Path
+import json, os, subprocess, sys
+root = Path(sys.argv[1])
+minimum = int(os.environ.get('BRIDGECHAT_MIN_SDK_MAJOR', '26'))
+runtimes = [r for r in json.loads((root/'simulator-runtimes.json').read_text())['runtimes']
+            if r.get('isAvailable') and r['identifier'].startswith('com.apple.CoreSimulator.SimRuntime.iOS-')
+            and int(r['version'].split('.')[0]) >= minimum]
+if not runtimes:
+    raise SystemExit(f'No available iOS {minimum}+ runtime; native glass screenshots are required.')
+runtime = max(runtimes, key=lambda r: tuple(map(int, r['version'].split('.'))))
+types = json.loads((root/'simulator-types.json').read_text())['devicetypes']
+phones = {d['name']: d for d in types if d['name'].startswith('iPhone')}
+created_path = root/'preview-created-devices.txt'
+def create(role, candidates):
+    attempts = []
+    for name in candidates:
+        if name not in phones:
+            continue
+        result = subprocess.run(['xcrun', 'simctl', 'create', f'BridgeChat-{role}-{os.getpid()}',
+                                 phones[name]['identifier'], runtime['identifier']], text=True, capture_output=True)
+        if result.returncode:
+            attempts.append({'device': name, 'result': 'not_supported_by_runtime'})
+            continue
+        device = result.stdout.strip()
+        with created_path.open('a') as output:
+            output.write(device+'\n')
+        # create may accept a hardware/runtime combination that cannot boot.
+        try:
+            subprocess.run(['xcrun', 'simctl', 'boot', device], check=True, capture_output=True, timeout=30)
+            subprocess.run(['xcrun', 'simctl', 'bootstatus', device, '-b'], check=True, capture_output=True, timeout=150)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            subprocess.run(['xcrun', 'simctl', 'shutdown', device], capture_output=True)
+            subprocess.run(['xcrun', 'simctl', 'delete', device], capture_output=True)
+            attempts.append({'device': name, 'result': 'could_not_boot'})
+            continue
+        subprocess.run(['xcrun', 'simctl', 'shutdown', device], check=True, capture_output=True)
+        return {'udid': device, 'name': name, 'device_type': phones[name]['identifier'],
+                'runtime': runtime['identifier'], 'runtime_version': runtime['version'], 'attempts': attempts}
+    raise SystemExit(f'Could not boot a dedicated {role} iPhone simulator.')
+primary_names = ['iPhone 17', 'iPhone 18 Pro', 'iPhone 16', 'iPhone 17 Pro', 'iPhone 15']
+primary = create('standard', primary_names + sorted(set(phones)-set(primary_names)))
+compact = create('compact', ['iPhone SE (3rd generation)', 'iPhone 13 mini', 'iPhone 12 mini',
+                              'iPhone 17e', 'iPhone 16e', 'iPhone 16', 'iPhone 15'])
+selection = {'standard': primary, 'compact': compact,
+             'compact_note': 'Actual model and image dimensions are reported; compact uses the first supported candidate.'}
+(root/'simulator-selection.json').write_text(json.dumps(selection, indent=2), encoding='utf-8')
+print(json.dumps(selection))
+PY
+
+standard="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["standard"]["udid"])' "$build_root/simulator-selection.json")"
+compact="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["compact"]["udid"])' "$build_root/simulator-selection.json")"
+for device in "$standard" "$compact"; do
+  xcrun simctl boot "$device"
+  xcrun simctl bootstatus "$device" -b
+  xcrun simctl install "$device" "$build_root/SimulatorData/Build/Products/Debug-iphonesimulator/BridgeChat.app"
+  xcrun simctl shutdown "$device"
+done
+
+capture() {
+  local device="$1" role="$2" case_name="$3" appearance="$4" content_size="$5"
+  xcrun simctl boot "$device" >/dev/null 2>&1 || true
+  xcrun simctl bootstatus "$device" -b
+  xcrun simctl status_bar "$device" override --time '9:41' --dataNetwork wifi --wifiMode active --wifiBars 3 --batteryState charged --batteryLevel 100
+  xcrun simctl ui "$device" appearance "$appearance"
+  xcrun simctl ui "$device" content_size "$content_size"
+  xcrun simctl terminate "$device" app.bridgechat.ios >/dev/null 2>&1 || true
+  xcrun simctl launch "$device" app.bridgechat.ios -AppleLanguages '(zh-Hans)' -AppleLocale zh_CN
+  sleep 4
+  xcrun simctl io "$device" screenshot "$artifact_dir/ios-login-$case_name.png"
+  xcrun swift verify-preview.swift "$artifact_dir/ios-login-$case_name.png" "$case_name" > "$artifact_dir/ios-login-$case_name-ocr.json"
+  python3 - "$build_root" "$artifact_dir" "$role" "$case_name" "$appearance" "$content_size" <<'PY'
+from pathlib import Path
+import json, subprocess, sys
+root, artifacts = map(Path, sys.argv[1:3])
+role, case, appearance, size = sys.argv[3:]
+device = json.loads((root/'simulator-selection.json').read_text())[role]
+def actual(setting):
+    return subprocess.check_output(['xcrun', 'simctl', 'ui', device['udid'], setting], text=True).strip()
+row = {'case': case, 'role': role, 'device': device['name'], 'runtime': device['runtime_version'],
+       'appearance': appearance, 'content_size': size, 'actual_appearance': actual('appearance'),
+       'actual_content_size': actual('content_size'), 'screenshot': f'ios-login-{case}.png',
+       'ocr': json.loads((artifacts/f'ios-login-{case}-ocr.json').read_text())}
+if row['actual_appearance'] != appearance or row['actual_content_size'] != size:
+    raise SystemExit('Simulator appearance or Dynamic Type did not match the requested preview case: '+json.dumps(row))
+with (root/'preview-cases.jsonl').open('a', encoding='utf-8') as output:
+    output.write(json.dumps(row, ensure_ascii=False)+'\n')
+PY
+  xcrun simctl shutdown "$device"
+}
+
+capture "$standard" standard light light large
+capture "$standard" standard dark dark large
+capture "$compact" compact compact light large
+capture "$standard" standard large-type dark extra-extra-extra-large
+
+# Preserve the previous artifact names for existing delivery tooling.
+cp "$artifact_dir/ios-login-light.png" "$artifact_dir/ios-login-preview.png"
+cp "$artifact_dir/ios-login-light-ocr.json" "$artifact_dir/ios-login-ocr.json"
+cp "$build_root/simulator-selection.json" "$artifact_dir/simulator-selection.json"
+python3 - "$build_root/preview-cases.jsonl" "$artifact_dir/preview-validation.json" <<'PY'
+import json, sys
+from pathlib import Path
+cases = [json.loads(line) for line in Path(sys.argv[1]).read_text(encoding='utf-8').splitlines()]
+passed = len(cases) == 4 and all(row['ocr']['ok'] for row in cases)
+report = {'ok': passed, 'cases': cases,
+          'scope': 'Unauthenticated native login rendering only; no Telegram credentials, chat fixtures or authentication bypass.',
+          'limitations': 'OCR checks visible Chinese text and image dimensions; signed-device, interactive keyboard, authenticated chat and screen-reader checks are separate.'}
+Path(sys.argv[2]).write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding='utf-8')
+if not passed:
+    raise SystemExit('Missing or failed native login preview case.')
+PY

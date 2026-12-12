@@ -1,0 +1,101 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")"
+artifact_dir="$1"
+build_root="$2"
+
+# This separate simulator-only host renders the real views with isolated data.
+# It never modifies the production target, calls login, or saves a real token.
+python3 - "$PWD" "$build_root" <<'PY'
+from pathlib import Path
+import hashlib, shutil, sys
+source, build = map(Path, sys.argv[1:])
+target = build/'FixtureProject'
+target.mkdir(exist_ok=False)
+for name in ('BridgeChat','BridgeChat.xcodeproj'):
+    shutil.copytree(source/name, target/name)
+original = (source/'BridgeChat/BridgeChatApp.swift').read_text('utf-8')
+prefix, views = original.split('struct RootScreen: View {', 1)
+assert '@main @MainActor struct BridgeChatApp' in prefix
+marker = '@State private var tab: MainTab = .chats'
+assert views.count(marker) == 1
+views = views.replace(marker, '@State private var tab: MainTab = ProcessInfo.processInfo.environment["BRIDGECHAT_FIXTURE_SCREEN", default: ""].contains("settings") ? .settings : .chats')
+host = r'''import SwiftUI
+import UIKit
+@main @MainActor struct FixtureApp: App {
+    @StateObject private var store: SessionStore
+    init() {
+        let fixture = SessionStore()
+        let screen = ProcessInfo.processInfo.environment["BRIDGECHAT_FIXTURE_SCREEN", default: "chats-light"]
+        let unbound = screen.contains("unbound")
+        let now = Date().timeIntervalSince1970
+        let expiry: Any = unbound ? NSNull() : now + 30 * 86400
+        let user: [String: Any] = ["id":"visual-fixture", "username":"界面验收", "account_id":unbound ? NSNull() : "fixture-account", "license_expires_at":expiry]
+        let auth: [String: Any] = ["state":unbound ? "unassigned" : "ready", "mode":"telegram", "user":user, "server_time":now, "expires_at":expiry]
+        fixture.auth = try! JSONDecoder().decode(AuthReply.self, from: JSONSerialization.data(withJSONObject: auth))
+        fixture.phase = unbound ? .waiting : .ready
+        let titles = ["产品交流", "周末计划", "设计笔记", "读书小组", "旅行清单", "工作备忘"]
+        let previews = ["新界面已经整理好了，一起看看。", "周六下午见，地点稍后确认。", "留白和阅读体验都很重要。", "这周分享一本喜欢的书。", "把想去的地方慢慢记录下来。", "今天的事情已经处理完成。"]
+        if !unbound {
+            fixture.chats = titles.enumerated().map { index, title in
+                Chat(id:String(10+index), title:title, last_message:previews[index], unread_count:index == 0 ? 3 : index == 3 ? 1 : 0)
+            }
+        }
+        if screen.hasPrefix("chat-") {
+            fixture.chat = fixture.chats[0]
+            fixture.messages = [
+                Message(id:"1",chat_id:"10",text:"这次把会话列表和聊天页面都重新整理了。",outgoing:false,date:now-600,status:nil),
+                Message(id:"2",chat_id:"10",text:"看到了，导航更轻，消息也更好读。",outgoing:true,date:now-550,status:"sent"),
+                Message(id:"3",chat_id:"10",text:"卡密绑定放在设置里，绑定后能直接看到到期时间。",outgoing:false,date:now-400,status:nil),
+                Message(id:"4",chat_id:"10",text:"好的，我再试试多行输入和历史消息。",outgoing:true,date:now-300,status:"sent")
+            ]
+        }
+        _store = StateObject(wrappedValue: fixture)
+    }
+    var body: some Scene { WindowGroup { RootScreen().environmentObject(store) } }
+}
+'''
+(target/'BridgeChat/BridgeChatApp.swift').write_text(host+'\nstruct RootScreen: View {'+views, encoding='utf-8')
+(build/'fixture-production-ui.sha256').write_text(hashlib.sha256(original.encode()).hexdigest(), encoding='ascii')
+PY
+
+xcodebuild build -project "$build_root/FixtureProject/BridgeChat.xcodeproj" -scheme BridgeChat -configuration Debug \
+  -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
+  -derivedDataPath "$build_root/FixtureData" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+  PRODUCT_BUNDLE_IDENTIFIER=app.bridgechat.ios.preview ARCHS="$(uname -m)" ONLY_ACTIVE_ARCH=YES \
+  > "$build_root/fixture-build.log" 2>&1
+
+device_type="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["standard"]["device_type"])' "$build_root/simulator-selection.json")"
+runtime="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["standard"]["runtime"])' "$build_root/simulator-selection.json")"
+device="$(xcrun simctl create "BridgeChat-fixture-$$" "$device_type" "$runtime")"
+cleanup() {
+  xcrun simctl shutdown "$device" >/dev/null 2>&1 || true
+  xcrun simctl delete "$device" >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
+xcrun simctl boot "$device"
+xcrun simctl bootstatus "$device" -b
+xcrun simctl status_bar "$device" override --time '9:41' --dataNetwork wifi --wifiMode active --wifiBars 3 --batteryState charged --batteryLevel 100
+xcrun simctl install "$device" "$build_root/FixtureData/Build/Products/Debug-iphonesimulator/BridgeChat.app"
+for screen in chats-light chats-dark chats-unbound settings-unbound settings-bound chat-light chat-dark; do
+  appearance=light
+  [[ "$screen" != *dark ]] || appearance=dark
+  xcrun simctl ui "$device" appearance "$appearance"
+  xcrun simctl terminate "$device" app.bridgechat.ios.preview >/dev/null 2>&1 || true
+  SIMCTL_CHILD_BRIDGECHAT_FIXTURE_SCREEN="$screen" xcrun simctl launch "$device" app.bridgechat.ios.preview -AppleLanguages '(zh-Hans)' -AppleLocale zh_CN
+  sleep 3
+  xcrun simctl io "$device" screenshot "$artifact_dir/ios-fixture-$screen.png"
+done
+python3 - "$PWD" "$build_root" "$artifact_dir" <<'PY'
+from pathlib import Path
+import hashlib, json, sys
+source, build, artifacts = map(Path, sys.argv[1:])
+digest = hashlib.sha256((source/'BridgeChat/BridgeChatApp.swift').read_text('utf-8').encode()).hexdigest()
+assert digest == (build/'fixture-production-ui.sha256').read_text('ascii')
+files = sorted(artifacts.glob('ios-fixture-*.png'))
+assert len(files) == 7 and all(p.stat().st_size > 10000 for p in files)
+report = {'ok':True, 'production_source_unchanged':True, 'production_ui_sha256':digest,
+          'scope':'Separate simulator-only fixture host. Real UI views, synthetic visual data. Not real account authorization; fixture host is excluded from the delivered IPA.',
+          'screenshots':{p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in files}}
+(artifacts/'fixture-preview-validation.json').write_text(json.dumps(report,indent=2),encoding='utf-8')
+PY

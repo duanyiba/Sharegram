@@ -8,11 +8,13 @@ on:
       - 'ios/**'
       - 'BridgeChat/**'
       - 'BridgeChat.xcodeproj/**'
+      - 'tests/**'
       - 'build-unsigned.sh'
       - 'verify-unsigned-ipa.py'
       - 'verify-encoding.py'
       - 'source-utf8-sha256.json'
       - 'capture-preview.sh'
+      - 'capture-authenticated-preview.sh'
       - 'verify-preview.swift'
       - '.github/workflows/ios-unsigned.yml'
 
@@ -25,8 +27,12 @@ concurrency:
 
 jobs:
   build:
-    runs-on: macos-15
-    timeout-minutes: 30
+    # Official GA arm64 image. Pin the installed stable toolchain, not its default.
+    runs-on: xcode-27
+    timeout-minutes: 40
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+      BRIDGECHAT_MIN_SDK_MAJOR: '27'
     steps:
       - name: Check out source
         uses: actions/checkout@v6
@@ -41,7 +47,7 @@ jobs:
           else
             bash build-unsigned.sh
           fi
-      - name: Verify Chinese rendering on iPhone simulator
+      - name: Verify native login in light, dark, compact and large type layouts
         shell: bash
         env:
           ARTIFACT_DIR: ${{ steps.build.outputs.artifact_dir }}
@@ -51,6 +57,19 @@ jobs:
             bash ios/capture-preview.sh "$ARTIFACT_DIR" "$BUILD_ROOT"
           else
             bash capture-preview.sh "$ARTIFACT_DIR" "$BUILD_ROOT"
+          fi
+      - name: Capture isolated authenticated layout fixtures
+        shell: bash
+        env:
+          ARTIFACT_DIR: ${{ steps.build.outputs.artifact_dir }}
+          BUILD_ROOT: ${{ steps.build.outputs.build_root }}
+        run: |
+          if [[ -f ios/capture-authenticated-preview.sh ]]; then
+            bash ios/capture-authenticated-preview.sh "$ARTIFACT_DIR" "$BUILD_ROOT"
+          elif [[ -f capture-authenticated-preview.sh ]]; then
+            bash capture-authenticated-preview.sh "$ARTIFACT_DIR" "$BUILD_ROOT"
+          else
+            echo 'No isolated fixture host is included in this checkout.'
           fi
       - name: Upload unsigned IPA and validation
         if: always() && steps.build.outputs.artifact_dir != ''
@@ -70,5 +89,9 @@ jobs:
             ${{ steps.build.outputs.build_root }}/xcodebuild.log
             ${{ steps.build.outputs.build_root }}/xcode-version.txt
             ${{ steps.build.outputs.build_root }}/simulator-build.log
+            ${{ steps.build.outputs.build_root }}/simulator-selection.json
+            ${{ steps.build.outputs.build_root }}/simctl-ui-help.txt
+            ${{ steps.build.outputs.build_root }}/preview-cases.jsonl
+            ${{ steps.build.outputs.build_root }}/fixture-build.log
           if-no-files-found: warn
           retention-days: 7

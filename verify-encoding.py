@@ -26,7 +26,7 @@ for file in (root / 'BridgeChat').glob('*.swift'):
     if '\ufffd' in text:
         raise SystemExit('Damaged Unicode replacement characters in: ' + file.name)
 ui = (root / 'BridgeChat/BridgeChatApp.swift').read_text(encoding='utf-8')
-for expected in ('欢迎回来', '登录', '用户名', '激活使用权限', '你的会话'):
+for expected in ('欢迎回来', '登录', '用户名', '聊天', '设置', '绑定卡密', '输入卡密'):
     if expected not in ui:
         raise SystemExit('Missing expected Chinese UI text: ' + ascii(expected))
 print(json.dumps({'ok': True, 'manifest_files_verified': verified, 'chinese_ui_text_verified': True}))

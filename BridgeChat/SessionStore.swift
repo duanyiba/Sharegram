@@ -11,6 +11,8 @@ import SwiftUI
     @Published var messages: [Message] = []
     @Published var chat: Chat?
     @Published var hasMore = false
+    @Published var loadingChats = false
+    @Published var loadingMessages = false
     @Published var installURL: URL?
     @Published var updateDescription = ""
     private var api: APIClient?
@@ -26,6 +28,10 @@ import SwiftUI
     private var pendingChatID: String?
     private var visibleIDs = Set<String>()
     private var sentReadIDs = Set<String>()
+    private var resumeChatID: String?
+    private var chatsRequest: UUID?
+    private var messagesRequest: UUID?
+    private var chatSelection = UUID()
 
     init() {
         // Retire the former editable address without ever reading or using it.
@@ -36,8 +42,11 @@ import SwiftUI
         foreground = active
         poller?.cancel()
         if !active {
+            epoch += 1
+            if let selected = chat { resumeChatID = selected.id }
             // Remove private content before a background/app-switcher snapshot.
             chats = []; messages = []; chat = nil; visibleIDs = []; sentReadIDs = []
+            chatsRequest = nil; messagesRequest = nil; loadingChats = false; loadingMessages = false
             if token != nil { phase = .validating }
             return
         }
@@ -56,9 +65,9 @@ import SwiftUI
                         self.applyAuth(reply)
                         if self.phase == .ready {
                             if self.chat != nil { try await self.refreshMessages() }
-                            else { let result: ChatsReply = try await self.authorized("v1/chats"); self.chats = result.chats }
+                            else { await self.refreshChats(clearError: false) }
                         }
-                    } catch { if !(error is CancellationError) { self.errorMessage = error.localizedDescription } }
+                    } catch { if !Task.isCancelled { self.present(error) } }
                 }
                 do { try await Task.sleep(nanoseconds: 3_000_000_000) } catch { return }
             }
@@ -90,29 +99,41 @@ import SwiftUI
             acceptedClient = true
             applyAuth(reply)
             if foreground { foregroundChanged(true) }
-        } catch { if !(error is CancellationError) { errorMessage = error.localizedDescription } }
+        } catch { if requestEpoch == epoch { present(error) } }
     }
 
     func activate(_ key: String) async {
         guard !busy, auth?.canActivate == true else { return }
         busy = true; defer { busy = false }
+        let requestEpoch = epoch
         do {
             let reply: AuthReply = try await authorized("v1/licenses/activate", method: "POST", body: ["key": key.trimmingCharacters(in: .whitespacesAndNewlines)])
             applyAuth(reply); errorMessage = nil
-        } catch { errorMessage = error.localizedDescription }
+            if phase == .ready { await refreshChats() }
+        } catch { if requestEpoch == epoch { present(error) } }
     }
 
     func refreshStatus() async {
         guard !busy, token != nil else { return }
         busy = true; defer { busy = false }
+        let requestEpoch = epoch
         do {
             let reply: AuthReply = try await authorized("v1/auth")
             applyAuth(reply); errorMessage = nil
-        } catch { if !(error is CancellationError) { errorMessage = error.localizedDescription } }
+            if phase == .ready, chat == nil { await refreshChats() }
+        } catch { if requestEpoch == epoch { present(error) } }
     }
 
     private func applyAuth(_ reply: AuthReply) {
         guard token != nil else { return }
+        let assignmentChanged = auth != nil && (auth?.user?.id != reply.user?.id || auth?.user?.account_id != reply.user?.account_id)
+        if assignmentChanged {
+            epoch += 1; resumeChatID = nil
+            chats = []; messages = []; chat = nil; hasMore = false
+            chatsRequest = nil; messagesRequest = nil; loadingChats = false; loadingMessages = false
+            visibleIDs = []; sentReadIDs = []
+            pendingText = nil; pendingID = nil; pendingChatID = nil
+        }
         auth = reply
         if reply.user?.account_id != nil, reply.state != "unassigned",
            let expiry = reply.expires_at ?? reply.user?.license_expires_at, let serverTime = reply.server_time {
@@ -133,6 +154,8 @@ import SwiftUI
             chats = []; messages = []; chat = nil; hasMore = false
             visibleIDs = []; sentReadIDs = []
             pendingText = nil; pendingID = nil; pendingChatID = nil
+            resumeChatID = nil; chatsRequest = nil; messagesRequest = nil
+            loadingChats = false; loadingMessages = false
         }
         phase = nextPhase
     }
@@ -161,29 +184,73 @@ import SwiftUI
 
     func open(_ selected: Chat) {
         guard phase == .ready, auth?.canChat == true else { return }
+        chatSelection = UUID()
+        resumeChatID = nil; messagesRequest = nil; loadingMessages = false; errorMessage = nil
         chat = selected; messages = []; messageLimit = 50; visibleIDs = []; sentReadIDs = []
-        Task { do { try await refreshMessages() } catch { errorMessage = error.localizedDescription } }
+        Task { await refreshCurrentChat() }
     }
-    func back() { chat = nil; messages = []; visibleIDs = []; sentReadIDs = [] }
+    func back() {
+        chatSelection = UUID()
+        chat = nil; messages = []; visibleIDs = []; sentReadIDs = []; resumeChatID = nil
+        messagesRequest = nil; loadingMessages = false; hasMore = false; errorMessage = nil
+        Task { await refreshChats() }
+    }
+    func refreshChats(clearError: Bool = true) async {
+        guard phase == .ready, auth?.canChat == true, !loadingChats else { return }
+        if clearError { errorMessage = nil }
+        let requestID = UUID(), requestEpoch = epoch
+        chatsRequest = requestID; loadingChats = true
+        defer { if chatsRequest == requestID { chatsRequest = nil; loadingChats = false } }
+        do {
+            let result: ChatsReply = try await authorized("v1/chats")
+            guard chatsRequest == requestID else { return }
+            chats = result.chats
+            if let selectedID = resumeChatID {
+                resumeChatID = nil
+                if let selected = chats.first(where: { $0.id == selectedID }) { open(selected) }
+            }
+        } catch { if requestEpoch == epoch { present(error) } }
+    }
+    func refreshCurrentChat() async {
+        let requestEpoch = epoch, selectedID = chat?.id
+        do {
+            try await refreshMessages()
+            if requestEpoch == epoch && chat?.id == selectedID { errorMessage = nil }
+        }
+        catch { if requestEpoch == epoch && chat?.id == selectedID { present(error) } }
+    }
+    private func present(_ error: Error) {
+        guard foreground, !(error is CancellationError), (error as? URLError)?.code != .cancelled else { return }
+        errorMessage = error.localizedDescription
+    }
     func loadMore() async {
-        guard phase == .ready, auth?.canChat == true else { return }
+        guard phase == .ready, auth?.canChat == true, !loadingMessages else { return }
         messageLimit = min(200, messageLimit + 50)
-        do { try await refreshMessages() } catch { errorMessage = error.localizedDescription }
+        await refreshCurrentChat()
     }
     private func chatPath(_ id: String) throws -> String {
         guard id.range(of: "^-?[0-9]{1,16}$", options: .regularExpression) != nil else { throw APIError(status: 0, message: "会话标识无效。") }
         return "v1/chats/" + id
     }
     private func refreshMessages() async throws {
-        guard phase == .ready, auth?.canChat == true, let selected = chat else { return }
+        guard phase == .ready, auth?.canChat == true, let selected = chat, !loadingMessages else { return }
+        let requestID = UUID()
+        messagesRequest = requestID; loadingMessages = true
+        defer { if messagesRequest == requestID { messagesRequest = nil; loadingMessages = false } }
+        do {
         let result: MessagesReply = try await authorized(try chatPath(selected.id) + "/messages?limit=\(messageLimit)")
-        guard chat?.id == selected.id else { return }
+        guard chat?.id == selected.id, messagesRequest == requestID else { return }
         // Replace the authoritative window so edits/deletions cannot linger in an old page.
         messages = result.messages; hasMore = result.has_more && messageLimit < 200
         let visible = visibleIDs.subtracting(sentReadIDs)
         if !visible.isEmpty {
             let _: OKReply = try await authorized(try chatPath(selected.id) + "/read", method: "POST", body: ["message_ids": Array(visible)])
+            guard chat?.id == selected.id, messagesRequest == requestID else { return }
             sentReadIDs.formUnion(visible)
+        }
+        } catch {
+            guard chat?.id == selected.id, messagesRequest == requestID else { throw CancellationError() }
+            throw error
         }
     }
     func setVisible(_ id: String, visible: Bool) {
@@ -194,11 +261,14 @@ import SwiftUI
         guard !busy, phase == .ready, auth?.canChat == true, let selected = chat, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               text.utf16.count <= 4096 else { return false }
         busy = true; defer { busy = false }
+        let requestEpoch = epoch
+        let selection = chatSelection
         if pendingText != text || pendingChatID != selected.id || pendingID == nil {
             pendingText = text; pendingChatID = selected.id; pendingID = UUID().uuidString.lowercased()
         }
         do {
             let result: Message = try await authorized(try chatPath(selected.id) + "/messages", method: "POST", body: ["text": text, "request_id": pendingID!])
+            guard chat?.id == selected.id, selection == chatSelection else { return false }
             if result.status == "failed" {
                 // A definitive failure keeps the draft. A later explicit button press gets
                 // a new UUID; uncertain network errors still reuse the previous UUID.
@@ -207,9 +277,15 @@ import SwiftUI
                 return false
             }
             pendingText = nil; pendingID = nil; pendingChatID = nil; errorMessage = nil
-            do { try await refreshMessages() } catch { errorMessage = "消息已提交，刷新暂未完成，请查看后续同步结果。" }
+            do { try await refreshMessages() }
+            catch {
+                guard requestEpoch == epoch, foreground, token != nil, chat?.id == selected.id, selection == chatSelection,
+                      !(error is CancellationError), (error as? URLError)?.code != .cancelled else { return false }
+                errorMessage = "消息已提交，刷新暂未完成，请查看后续同步结果。"
+            }
+            guard requestEpoch == epoch, foreground, token != nil, chat?.id == selected.id, selection == chatSelection else { return false }
             return true
-        } catch { errorMessage = error.localizedDescription; return false }
+        } catch { if requestEpoch == epoch && selection == chatSelection { present(error) }; return false }
     }
     func logout() async {
         let oldToken = token
@@ -225,9 +301,12 @@ import SwiftUI
         expiryTask?.cancel(); expiryTask = nil
         deadline = nil; auth = nil; chats = []; messages = []; chat = nil
         visibleIDs = []; sentReadIDs = []; pendingID = nil; pendingText = nil; pendingChatID = nil
+        resumeChatID = nil; chatsRequest = nil; messagesRequest = nil
+        loadingChats = false; loadingMessages = false; hasMore = false
         installURL = nil; updateDescription = ""; phase = .signedOut
     }
     func checkUpdate() async {
+        let requestEpoch = epoch
         guard api?.baseURL.scheme?.lowercased() == "https" else {
             installURL = nil
             updateDescription = "当前服务暂不支持 iOS 在线安装更新，请联系管理员获取签名安装包。"
@@ -239,6 +318,6 @@ import SwiftUI
             guard update.available, (update.version_code ?? 0) > current else { updateDescription = "当前已是最新发布版本。"; installURL = nil; return }
             guard let raw = update.install_url, let url = api?.sameOriginInstallURL(raw) else { throw APIError(status: 0, message: "更新安装页必须与服务器使用同一个 HTTPS 来源。") }
             installURL = url; updateDescription = "发现 \(update.version_name ?? "新版本")。将打开签名安装页面，由你确认安装。"
-        } catch { errorMessage = error.localizedDescription }
+        } catch { if requestEpoch == epoch { present(error) } }
     }
 }

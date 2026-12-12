@@ -1,16 +1,17 @@
 import SwiftUI
+import UIKit
 
 @main @MainActor struct BridgeChatApp: App {
     @StateObject private var store = SessionStore()
     @Environment(\.scenePhase) private var scenePhase
-
     var body: some Scene {
         WindowGroup {
             ZStack {
                 RootScreen().environmentObject(store)
                 if scenePhase != .active {
-                    Color(red: 0.06, green: 0.13, blue: 0.23).ignoresSafeArea()
-                        .overlay(Text("BridgeChat").font(.largeTitle.bold()).foregroundColor(.white))
+                    ChatTheme.canvas.ignoresSafeArea()
+                        .overlay(VStack(spacing: 16) { ChatMark(size: 66); Text("桥聊").font(.title2.bold()) })
+                        .accessibilityHidden(true)
                 }
             }
             .task { store.foregroundChanged(scenePhase == .active) }
@@ -22,27 +23,43 @@ import SwiftUI
 struct RootScreen: View {
     @EnvironmentObject private var store: SessionStore
     var body: some View {
-        NavigationView {
-            Group {
-                switch store.phase {
-                case .signedOut: LoginScreen()
-                case .validating:
-                    VStack(spacing: 20) {
-                        ProgressView("正在验证登录及有效期…")
-                        if let error = store.errorMessage { Text(error).foregroundColor(.red).font(.footnote) }
-                        Button("退出登录") { Task { await store.logout() } }
-                    }.padding()
-                case .waiting: ActivationScreen()
-                case .ready:
-                    if let chat = store.chat { ChatScreen(chat: chat) }
-                    else { ChatListScreen() }
-                }
+        AppNavigation {
+            switch store.phase {
+            case .signedOut: LoginScreen()
+            case .validating: ValidatingScreen()
+            case .waiting, .ready: MainScreen()
             }
-            .navigationTitle(store.phase == .ready ? "消息" : "桥聊")
-            .navigationBarTitleDisplayMode(.inline)
+        }.tint(ChatTheme.accent)
+    }
+}
+
+private struct AppNavigation<Content: View>: View {
+    let content: Content
+    init(@ViewBuilder content: () -> Content) { self.content = content() }
+    var body: some View {
+        if #available(iOS 16.0, *) { NavigationStack { content } }
+        else { NavigationView { content }.navigationViewStyle(.stack) }
+    }
+}
+
+private struct ValidatingScreen: View {
+    @EnvironmentObject private var store: SessionStore
+    var body: some View {
+        VStack(spacing: 24) {
+            Spacer()
+            ChatMark(size: 72)
+            ProgressView("正在恢复你的会话…").font(.subheadline)
+            Text("确认登录状态与使用期限").font(.footnote).foregroundColor(.secondary)
+            ErrorNotice()
+            if store.errorMessage != nil {
+                Button("重新连接") { Task { await store.refreshStatus() } }
+                    .buttonStyle(ChatPrimaryButtonStyle()).disabled(store.busy)
+            }
+            Spacer()
+            Button("退出登录") { Task { await store.logout() } }.padding(.bottom, 24)
         }
-        .navigationViewStyle(.stack)
-        .tint(ChatTheme.accent)
+        .padding(.horizontal, 28).frame(maxWidth: 440).frame(maxWidth: .infinity)
+        .background(ChatTheme.canvas.ignoresSafeArea()).navigationTitle("").navigationBarTitleDisplayMode(.inline)
     }
 }
 
@@ -50,306 +67,725 @@ struct ErrorNotice: View {
     @EnvironmentObject private var store: SessionStore
     var body: some View {
         if let message = store.errorMessage, !message.isEmpty {
-            Text(message).font(.footnote).foregroundColor(.red).padding(12)
-                .frame(maxWidth: .infinity, alignment: .leading).background(Color.red.opacity(0.06)).cornerRadius(10)
+            HStack(alignment: .top, spacing: 9) {
+                Image(systemName: "exclamationmark.circle.fill").padding(.top, 1)
+                Text(message).fixedSize(horizontal: false, vertical: true)
+            }
+            .font(.footnote).foregroundColor(.red).padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.red.opacity(0.07), in: RoundedRectangle(cornerRadius: 12))
+            .accessibilityElement(children: .combine)
         }
     }
 }
 
 struct LoginScreen: View {
     @EnvironmentObject private var store: SessionStore
+    @Environment(\.scenePhase) private var scenePhase
     @State private var username = ""
     @State private var password = ""
     @State private var register = false
     @State private var consent = false
+    @FocusState private var field: LoginField?
+    private enum LoginField { case username, password }
+    private var canSubmit: Bool { consent && !store.busy && !username.isEmpty && !password.isEmpty }
+
     var body: some View {
-        ZStack {
-            ChatTheme.canvas.ignoresSafeArea()
-            ScrollView {
-                VStack(alignment: .leading, spacing: 28) {
-                    VStack(alignment: .leading, spacing: 14) {
-                        ChatMark(size: 64)
-                        Text(register ? "从这里，开始连接" : "欢迎回来").font(.system(size: 30, weight: .bold)).foregroundColor(ChatTheme.ink)
-                        Text(register ? "创建桥聊账号，激活后即可开始聊天。" : "登录桥聊，继续你的会话。").font(.subheadline).foregroundColor(.secondary)
-                    }.padding(.top, 18)
-                    VStack(spacing: 22) {
-                        HStack(spacing: 4) { modeButton("登录", value: false); modeButton("注册", value: true) }
-                            .padding(4).background(ChatTheme.canvas).cornerRadius(13)
-                        VStack(alignment: .leading, spacing: 16) {
-                            VStack(alignment: .leading, spacing: 8) {
-                                Text("用户名").font(.subheadline.weight(.semibold))
-                                HStack(spacing: 10) {
-                                    Image(systemName: "person").foregroundColor(ChatTheme.muted)
-                                    TextField("输入用户名", text: $username).textContentType(.username)
-                                        .textInputAutocapitalization(.never).autocorrectionDisabledCompat().accessibilityIdentifier("login.username")
-                                }.inputSurface()
-                            }
-                            VStack(alignment: .leading, spacing: 8) {
-                                Text("密码").font(.subheadline.weight(.semibold))
-                                HStack(spacing: 10) {
-                                    Image(systemName: "lock").foregroundColor(ChatTheme.muted)
-                                    SecureField("输入密码", text: $password).textContentType(register ? .newPassword : .password).accessibilityIdentifier("login.password")
-                                }.inputSurface()
-                            }
-                            if register { Text("用户名为 3–32 位字母、数字或下划线，密码至少 12 位。").font(.caption).foregroundColor(.secondary) }
+        ScrollView {
+            VStack(spacing: 28) {
+                VStack(spacing: 14) {
+                    ChatMark(size: 78).padding(.bottom, 5)
+                    Text(register ? "创建桥聊账号" : "欢迎回来").font(.largeTitle.bold())
+                    Text(register ? "注册后，可在设置中绑定卡密。" : "登录桥聊，继续你的会话。")
+                        .font(.subheadline).foregroundColor(.secondary)
+                }.padding(.top, 24)
+                VStack(spacing: 20) {
+                    Picker("登录方式", selection: $register) {
+                        Text("登录").tag(false); Text("注册").tag(true)
+                    }.pickerStyle(.segmented).disabled(store.busy)
+                        .onChange(of: register) { _ in password = ""; store.errorMessage = nil }
+                    VStack(alignment: .leading, spacing: 9) {
+                        Text("用户名").font(.subheadline.weight(.semibold))
+                        HStack(spacing: 12) {
+                            Image(systemName: "person").foregroundColor(.secondary).frame(width: 20)
+                            TextField("输入用户名", text: $username)
+                                .textContentType(.username).textInputAutocapitalization(.never).disableAutocorrection(true)
+                                .focused($field, equals: .username).submitLabel(.next)
+                                .onSubmit { field = .password }.accessibilityIdentifier("login.username")
+                        }.inputSurface()
+                        Text("密码").font(.subheadline.weight(.semibold)).padding(.top, 7)
+                        HStack(spacing: 12) {
+                            Image(systemName: "lock").foregroundColor(.secondary).frame(width: 20)
+                            SecureField("输入密码", text: $password)
+                                .textContentType(register ? .newPassword : .password).focused($field, equals: .password)
+                                .submitLabel(.go).onSubmit(submit).accessibilityIdentifier("login.password")
+                        }.inputSurface()
+                        if register {
+                            Text("用户名为 3–32 位字母、数字或下划线，密码至少 12 位。")
+                                .font(.caption).foregroundColor(.secondary).padding(.top, 3)
                         }
-                        Toggle(isOn: $consent) {
-                            Text("我了解账号会话由服务器托管，消息经服务器转发。").font(.caption).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
-                        }.toggleStyle(SwitchToggleStyle(tint: ChatTheme.accent))
-                        ErrorNotice()
-                        Button {
-                            let submittedPassword = password
-                            password = ""
-                            Task { await store.login(username: username, password: submittedPassword, register: register) }
-                        } label: {
-                            HStack(spacing: 9) {
-                                if store.busy { ProgressView().tint(.white) }
-                                Text(register ? "创建账号" : "登录")
-                                if !store.busy { Image(systemName: "arrow.right") }
-                            }
-                        }.buttonStyle(ChatPrimaryButtonStyle()).disabled(!consent || store.busy || username.isEmpty || password.isEmpty)
-                            .accessibilityIdentifier("login.submit")
-                    }.padding(22).cardSurface()
-                    Label("新账号登录后，输入管理员提供的激活码。", systemImage: "key.fill")
-                        .font(.caption).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
-                    Text("桥聊 · 使用 Telegram API 的第三方客户端").font(.caption2).foregroundColor(ChatTheme.muted).frame(maxWidth: .infinity)
-                }.frame(maxWidth: 440).padding(.horizontal, 24).padding(.bottom, 30).frame(maxWidth: .infinity)
-            }
-        }.onDisappear { password = "" }
+                    }
+                    Toggle(isOn: $consent) {
+                        Text("我了解账号会话由服务器托管，消息经服务器转发。")
+                            .font(.footnote).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
+                    }.toggleStyle(SwitchToggleStyle(tint: ChatTheme.accent))
+                    ErrorNotice()
+                    Button(action: submit) {
+                        HStack(spacing: 10) {
+                            if store.busy { ProgressView().tint(.white) }
+                            Text(register ? "注册并登录" : "登录")
+                            if !store.busy { Image(systemName: "arrow.right") }
+                        }
+                    }.buttonStyle(ChatPrimaryButtonStyle()).disabled(!canSubmit).accessibilityIdentifier("login.submit")
+                }
+                VStack(spacing: 8) {
+                    Text("登录后进入主界面，卡密可在设置中绑定。")
+                    Text("桥聊 · Telegram 第三方客户端").font(.caption2)
+                }.font(.caption).foregroundColor(.secondary).multilineTextAlignment(.center)
+            }.frame(maxWidth: 400).padding(.horizontal, 28).padding(.bottom, 32).frame(maxWidth: .infinity)
+        }
+        .dismissKeyboardOnScroll().background(ChatTheme.canvas.ignoresSafeArea())
+        .navigationTitle("").navigationBarTitleDisplayMode(.inline)
+        .onDisappear { password = ""; field = nil }
+        .onChange(of: scenePhase) { if $0 != .active { password = ""; field = nil } }
     }
-    private func modeButton(_ title: String, value: Bool) -> some View {
-        Button { register = value; password = "" } label: {
-            Text(title).font(.subheadline.weight(.semibold)).frame(maxWidth: .infinity).padding(.vertical, 11)
-                .foregroundColor(register == value ? ChatTheme.ink : ChatTheme.muted)
-                .background(register == value ? Color(.systemBackground) : Color.clear).cornerRadius(10)
-        }.buttonStyle(.plain).disabled(store.busy)
+    private func submit() {
+        guard canSubmit else { return }
+        let submittedPassword = password
+        password = ""; field = nil
+        Task { await store.login(username: username, password: submittedPassword, register: register) }
     }
 }
 
-struct ActivationScreen: View {
+private enum MainTab { case chats, settings }
+
+private struct MainScreen: View {
     @EnvironmentObject private var store: SessionStore
-    @State private var key = ""
+    @State private var tab: MainTab = .chats
     var body: some View {
-        ZStack {
-            ChatTheme.canvas.ignoresSafeArea()
-            ScrollView {
-                VStack(alignment: .leading, spacing: 24) {
-                    ChatMark(size: 60)
-                    Text(store.auth?.waitingTitle ?? "正在确认账号状态").font(.largeTitle.bold()).foregroundColor(ChatTheme.ink)
-                    Text("你好，\(store.auth?.user?.username ?? "")。你的桥聊账号已登录。").font(.subheadline).foregroundColor(.secondary)
-                    VStack(alignment: .leading, spacing: 18) {
-                        Label(store.auth?.canActivate == true ? "激活使用权限" : "服务准备状态", systemImage: store.auth?.canActivate == true ? "key.fill" : "clock").font(.headline)
-                        Text(store.auth?.waitingDetail ?? "正在等待服务器确认，请稍后刷新。").font(.subheadline).foregroundColor(.secondary)
-                        if store.auth?.canActivate == true {
-                            SecureField("输入管理员提供的激活码", text: $key).inputSurface()
-                                .textInputAutocapitalization(.never).autocorrectionDisabledCompat()
-                            Button { Task { await store.activate(key); if store.phase == .ready { key = "" } } } label: {
-                                HStack { if store.busy { ProgressView().tint(.white) }; Text("激活并开始聊天") }
-                            }.buttonStyle(ChatPrimaryButtonStyle()).disabled(key.isEmpty || store.busy)
-                            Text("激活成功后开始计时；暂无可用账号时，激活码不会被消耗。").font(.caption).foregroundColor(.secondary)
-                        }
-                        ErrorNotice()
-                        Button("刷新账号状态") { key = ""; Task { await store.refreshStatus() } }.disabled(store.busy)
-                    }.padding(22).cardSurface()
-                    Button("退出登录") { key = ""; Task { await store.logout() } }.font(.subheadline).frame(maxWidth: .infinity)
-                }.frame(maxWidth: 440).padding(24).frame(maxWidth: .infinity)
+        Group {
+            if let chat = store.chat, store.auth?.canChat == true {
+                ChatScreen(chat: chat).id(chat.id)
+            } else {
+                Group {
+                    if tab == .chats { ChatListScreen { tab = .settings } }
+                    else { AccountScreen() }
+                }
+                .safeAreaInset(edge: .bottom, spacing: 0) {
+                    FloatingTabs(selection: $tab).padding(.horizontal, 30).padding(.top, 8).padding(.bottom, 8)
+                }
             }
-        }.onDisappear { key = "" }.onChange(of: store.auth?.canActivate) { if $0 != true { key = "" } }
+        }
+    }
+}
+
+private struct FloatingTabs: View {
+    @Binding var selection: MainTab
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    var body: some View {
+        HStack(spacing: 4) {
+            tab("聊天", symbol: "bubble.left.and.bubble.right.fill", value: .chats)
+            tab("设置", symbol: "gearshape.fill", value: .settings)
+        }
+        .padding(6).frame(maxWidth: 330).modifier(GlassSurface(radius: 32))
+        .shadow(color: Color.black.opacity(0.07), radius: 14, y: 5)
+        .accessibilityElement(children: .contain).accessibilityLabel("主导航")
+    }
+    private func tab(_ title: String, symbol: String, value: MainTab) -> some View {
+        Button {
+            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) { selection = value }
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: symbol).font(.system(size: 19, weight: .semibold))
+                Text(title).font(.subheadline.weight(.semibold))
+            }
+            .foregroundColor(selection == value ? ChatTheme.accent : .secondary)
+            .frame(maxWidth: .infinity).frame(minHeight: 48)
+            .background(selection == value ? ChatTheme.accent.opacity(0.12) : Color.clear, in: Capsule())
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain).accessibilityAddTraits(selection == value ? .isSelected : [])
     }
 }
 
 struct ChatListScreen: View {
     @EnvironmentObject private var store: SessionStore
-    @State private var showSettings = false
+    let openSettings: () -> Void
     @State private var search = ""
+    @State private var unreadOnly = false
+    @FocusState private var searching: Bool
+    private var unreadChats: Int { store.chats.filter { $0.unread_count > 0 }.count }
     private var visibleChats: [Chat] {
         let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
-        return query.isEmpty ? store.chats : store.chats.filter { $0.title.localizedCaseInsensitiveContains(query) }
+        return store.chats.filter { chat in
+            (!unreadOnly || chat.unread_count > 0) && (query.isEmpty || chat.title.localizedCaseInsensitiveContains(query) || chat.last_message.localizedCaseInsensitiveContains(query))
+        }
     }
+
     var body: some View {
-        ZStack {
-            ChatTheme.canvas.ignoresSafeArea()
-            ScrollView {
-                VStack(alignment: .leading, spacing: 20) {
-                    HStack {
-                        VStack(alignment: .leading, spacing: 5) {
-                            Text("你的会话").font(.system(size: 28, weight: .bold)).foregroundColor(ChatTheme.ink)
-                            Text("让每一次连接，都更简单。").font(.subheadline).foregroundColor(.secondary)
-                        }
-                        Spacer()
-                        Button { showSettings = true } label: {
-                            Text(String((store.auth?.user?.username ?? "我").prefix(1)).uppercased())
-                                .font(.headline).foregroundColor(ChatTheme.accent).frame(width: 44, height: 44)
-                                .background(ChatTheme.accent.opacity(0.1)).clipShape(Circle())
-                        }.accessibilityLabel("我的账号")
-                    }
-                    HStack { Image(systemName: "magnifyingglass").foregroundColor(ChatTheme.muted); TextField("搜索会话", text: $search) }.inputSurface()
-                    if let expiry = store.auth?.expires_at ?? store.auth?.user?.license_expires_at {
-                        Label("有效期至 \(Date(timeIntervalSince1970: expiry).formatted(date: .abbreviated, time: .shortened))", systemImage: "clock")
-                            .font(.caption).foregroundColor(ChatTheme.muted)
-                    }
-                    if visibleChats.isEmpty {
-                        VStack(spacing: 12) {
-                            Image(systemName: "bubble.left.and.bubble.right").font(.system(size: 38)).foregroundColor(ChatTheme.accent.opacity(0.65))
-                            Text(search.isEmpty ? "还没有会话" : "没有找到会话").font(.headline)
-                            Text(search.isEmpty ? "同步完成后，你的聊天会出现在这里。" : "试试其他关键词。").font(.subheadline).foregroundColor(.secondary)
-                        }.frame(maxWidth: .infinity).padding(.vertical, 58).cardSurface()
-                    } else {
-                        LazyVStack(spacing: 0) {
-                            ForEach(visibleChats) { chat in
-                                Button { store.open(chat) } label: {
-                                    HStack(spacing: 14) {
-                                        Text(String(chat.title.prefix(1))).font(.title3.bold()).foregroundColor(ChatTheme.accent)
-                                            .frame(width: 48, height: 48).background(ChatTheme.accent.opacity(0.09)).clipShape(Circle())
-                                        VStack(alignment: .leading, spacing: 5) {
-                                            Text(chat.title).font(.headline).foregroundColor(.primary)
-                                            Text(chat.last_message).font(.subheadline).foregroundColor(.secondary).lineLimit(1)
-                                        }
-                                        Spacer()
-                                        if chat.unread_count > 0 { Text("\(chat.unread_count)").font(.caption2.bold()).foregroundColor(.white).padding(7).background(ChatTheme.accent).clipShape(Capsule()) }
-                                    }.padding(16).contentShape(Rectangle())
-                                }.buttonStyle(.plain)
-                                if chat.id != visibleChats.last?.id { Divider().padding(.leading, 78) }
-                            }
-                        }.cardSurface()
-                    }
-                    ErrorNotice()
-                }.padding(20).frame(maxWidth: 720).frame(maxWidth: .infinity)
+        Group {
+            if store.auth?.canChat == true { chatList }
+            else {
+                ScrollView {
+                    VStack(spacing: 16) {
+                        Image(systemName: store.auth?.canActivate == true ? "bubble.left.and.bubble.right" : "hourglass")
+                            .font(.system(size: 44, weight: .light)).foregroundColor(ChatTheme.accent)
+                        Text(store.auth?.canActivate == true ? "还未开通聊天" : store.auth?.waitingTitle ?? "正在确认账号状态")
+                            .font(.title2.bold())
+                        Text(store.auth?.canActivate == true ? "在设置中绑定卡密，开通后即可同步真实会话。" : store.auth?.waitingDetail ?? "请稍后刷新账号状态。")
+                            .font(.subheadline).foregroundColor(.secondary).multilineTextAlignment(.center)
+                        Button("前往设置", action: openSettings).buttonStyle(ChatPrimaryButtonStyle())
+                        ErrorNotice()
+                    }.frame(maxWidth: 360).padding(.horizontal, 28).padding(.top, 90).padding(.bottom, 32).frame(maxWidth: .infinity)
+                }.refreshable { await store.refreshStatus() }
             }
-        }.sheet(isPresented: $showSettings) { AccountScreen().environmentObject(store) }
+        }
+        .background(ChatTheme.surface.ignoresSafeArea()).navigationTitle("聊天").navigationBarTitleDisplayMode(.large)
+        .onDisappear { search = ""; searching = false }
+    }
+
+    private var chatList: some View {
+        VStack(spacing: 0) {
+            VStack(spacing: 12) {
+                HStack(spacing: 9) {
+                    Image(systemName: "magnifyingglass").foregroundColor(.secondary)
+                    TextField("搜索会话", text: $search).disableAutocorrection(true).focused($searching)
+                        .submitLabel(.search).onSubmit { searching = false }.accessibilityIdentifier("chats.search")
+                    if !search.isEmpty {
+                        Button { search = "" } label: { Image(systemName: "xmark.circle.fill").foregroundColor(.secondary) }
+                            .frame(width: 44, height: 44).accessibilityLabel("清除搜索")
+                    }
+                }.padding(.horizontal, 12).frame(minHeight: 44)
+                    .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 13))
+                HStack(spacing: 18) {
+                    filter("全部", active: !unreadOnly) { unreadOnly = false }
+                    filter(unreadChats > 0 ? "未读 \(unreadChats)" : "未读", active: unreadOnly) { unreadOnly = true }
+                    Spacer()
+                    if store.loadingChats { ProgressView().scaleEffect(0.8).accessibilityLabel("正在同步会话") }
+                }
+            }.padding(.horizontal, 16).padding(.top, 4).padding(.bottom, 7)
+            Divider()
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    if store.errorMessage != nil { ErrorNotice().padding(16) }
+                    if visibleChats.isEmpty { emptyState.padding(.horizontal, 28).padding(.vertical, 64) }
+                    else {
+                        ForEach(visibleChats) { chat in
+                            Button { searching = false; store.open(chat) } label: { ChatRow(chat: chat) }
+                                .buttonStyle(ChatRowButtonStyle())
+                            Divider().padding(.leading, 82)
+                        }
+                    }
+                }.frame(maxWidth: .infinity).padding(.bottom, 16)
+            }
+            .refreshable { await store.refreshChats() }.dismissKeyboardOnScroll().accessibilityLabel("你的会话")
+        }
+    }
+    @ViewBuilder private var emptyState: some View {
+        if store.loadingChats && store.chats.isEmpty {
+            VStack(spacing: 16) { ProgressView(); Text("正在获取会话…").font(.subheadline).foregroundColor(.secondary) }
+                .frame(maxWidth: .infinity)
+        } else {
+            VStack(spacing: 12) {
+                Image(systemName: store.errorMessage != nil && store.chats.isEmpty ? "wifi.exclamationmark" : "bubble.left.and.bubble.right")
+                    .font(.system(size: 42, weight: .light)).foregroundColor(ChatTheme.accent)
+                Text(emptyTitle).font(.title3.weight(.semibold))
+                Text(emptyDetail).font(.subheadline).foregroundColor(.secondary).multilineTextAlignment(.center)
+                if !search.isEmpty || unreadOnly {
+                    Button("显示全部会话") { search = ""; unreadOnly = false }.frame(minHeight: 44)
+                } else {
+                    Button("刷新会话") { Task { await store.refreshChats() } }.frame(minHeight: 44).disabled(store.loadingChats)
+                }
+            }.frame(maxWidth: .infinity)
+        }
+    }
+    private var emptyTitle: String {
+        if !search.isEmpty { return "没有找到会话" }
+        if unreadOnly { return "没有未读会话" }
+        return store.errorMessage != nil ? "暂时无法加载会话" : "还没有会话"
+    }
+    private var emptyDetail: String {
+        if !search.isEmpty { return "试试其他关键词，或查看全部会话。" }
+        if unreadOnly { return "当前会话没有未读消息。" }
+        return store.errorMessage != nil ? "检查网络后重试，已有账号状态会保留。" : "已有的 Telegram 会话会显示在这里，下拉可以刷新。"
+    }
+    private func filter(_ title: String, active: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(spacing: 8) {
+                Text(title).font(.subheadline.weight(active ? .semibold : .medium)).foregroundColor(active ? ChatTheme.accent : .secondary)
+                Capsule().fill(active ? ChatTheme.accent : Color.clear).frame(height: 3)
+            }.padding(.top, 8).frame(minWidth: 44, minHeight: 44)
+        }.buttonStyle(.plain).accessibilityAddTraits(active ? .isSelected : [])
     }
 }
 
+private struct ChatRow: View {
+    let chat: Chat
+    var body: some View {
+        HStack(spacing: 12) {
+            Avatar(title: chat.title, size: 54)
+            VStack(alignment: .leading, spacing: 5) {
+                Text(chat.title).font(.body.weight(.semibold)).foregroundColor(.primary).lineLimit(1)
+                Text(chat.last_message.isEmpty ? "暂无文字消息" : chat.last_message)
+                    .font(.subheadline).foregroundColor(.secondary).lineLimit(1)
+            }.frame(maxWidth: .infinity, alignment: .leading)
+            if chat.unread_count > 0 {
+                Text(chat.unread_count > 999 ? "999+" : String(chat.unread_count))
+                    .font(.caption.weight(.semibold)).monospacedDigit().foregroundColor(.white)
+                    .padding(.horizontal, 7).frame(minWidth: 23, minHeight: 23)
+                    .background(ChatTheme.actionFill, in: Capsule())
+                    .accessibilityLabel("\(chat.unread_count) 条未读消息")
+            }
+        }
+        .padding(.horizontal, 16).padding(.vertical, 10).contentShape(Rectangle())
+        .accessibilityElement(children: .combine)
+    }
+}
 
 private struct VisibleFrames: PreferenceKey {
     static var defaultValue: [String: CGRect] = [:]
     static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) { value.merge(nextValue(), uniquingKeysWith: { _, last in last }) }
 }
+private struct MessageBottom: PreferenceKey {
+    static var defaultValue: CGFloat = .greatestFiniteMagnitude
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
+}
 
 struct ChatScreen: View {
     @EnvironmentObject private var store: SessionStore
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
     let chat: Chat
     @State private var text = ""
+    @State private var composerFocused = false
+    @State private var composerHeight: CGFloat = 42
+    @State private var nearBottom = true
+    @State private var didInitialScroll = false
+    @State private var visibleLifecycle = UUID()
+    @State private var viewIsActive = false
+    @State private var firstVisibleID: String?
+    private let bottomID = "message-list-bottom"
+    private var canSend: Bool { !store.busy && store.auth?.canChat == true && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && text.utf16.count <= 4096 }
+
     var body: some View {
-        VStack(spacing: 0) {
-            GeometryReader { viewport in
-                ScrollViewReader { reader in
-                    ScrollView {
-                        LazyVStack(spacing: 12) {
-                            if store.hasMore { Button("加载更早消息（最多 200 条）") { Task { await store.loadMore() } }.font(.footnote) }
-                            ForEach(store.messages) { message in
-                                HStack {
-                                    if message.outgoing { Spacer(minLength: 48) }
-                                    VStack(alignment: .leading, spacing: 5) {
-                                        Text(message.text).textSelection(.enabled)
-                                        Text(Date(timeIntervalSince1970: message.date).formatted(date: .omitted, time: .shortened) + (message.status == "pending" ? " · 发送中" : message.status == "failed" ? " · 发送失败" : ""))
-                                            .font(.caption2).foregroundColor(.secondary)
-                                    }.padding(14).background(message.outgoing ? ChatTheme.accent.opacity(0.13) : Color(.systemBackground)).cornerRadius(18)
-                                    if !message.outgoing { Spacer(minLength: 48) }
-                                }
-                                .id(message.id)
+        GeometryReader { viewport in
+            ScrollViewReader { reader in
+                ScrollView {
+                    LazyVStack(spacing: 6) {
+                        if store.hasMore {
+                            Button { loadEarlier(reader) } label: {
+                                HStack(spacing: 8) {
+                                    if store.loadingMessages { ProgressView() }
+                                    Text("加载更早消息")
+                                }.font(.footnote).frame(minHeight: 44)
+                            }.disabled(store.loadingMessages)
+                        }
+                        if store.messages.isEmpty { messagePlaceholder.padding(.vertical, 72).frame(maxWidth: .infinity) }
+                        ForEach(Array(store.messages.enumerated()), id: \.element.id) { index, message in
+                            if startsDay(at: index) { dayLabel(message.date) }
+                            MessageBubble(message: message).id(message.id)
                                 .background(GeometryReader { geometry in
-                                    Color.clear.preference(key: VisibleFrames.self, value: message.outgoing ? [:] : [message.id: geometry.frame(in: .named("messageViewport"))])
+                                    Color.clear.preference(key: VisibleFrames.self,
+                                        value: [message.id: geometry.frame(in: .named("messageViewport"))])
                                 })
-                            }
-                        }.padding(16)
-                    }
-                    .coordinateSpace(name: "messageViewport")
-                    .onPreferenceChange(VisibleFrames.self) { frames in
-                        let visible = Set(frames.compactMap { entry -> String? in
-                            entry.value.maxY > 0 && entry.value.minY < viewport.size.height ? entry.key : nil
+                        }
+                        Color.clear.frame(height: 1).id(bottomID)
+                    }.padding(.horizontal, 12).padding(.top, 12).padding(.bottom, 6)
+                        .background(GeometryReader { geometry in
+                            Color.clear.preference(key: MessageBottom.self, value: geometry.frame(in: .named("messageViewport")).maxY)
                         })
-                        Task { @MainActor in store.replaceVisible(visible) }
+                }
+                .coordinateSpace(name: "messageViewport").dismissKeyboardOnScroll()
+                .onPreferenceChange(VisibleFrames.self) { frames in
+                    let visibleFrames = frames.filter { $0.value.maxY > 0 && $0.value.minY < viewport.size.height }
+                    let firstID = visibleFrames.min { $0.value.minY < $1.value.minY }?.key
+                    let incoming = Set(store.messages.filter { !$0.outgoing }.map(\.id))
+                    let visible = Set(visibleFrames.keys).intersection(incoming)
+                    let lifecycle = visibleLifecycle
+                    Task { @MainActor in
+                        guard viewIsActive, lifecycle == visibleLifecycle, scenePhase == .active,
+                              store.chat?.id == chat.id, store.auth?.canChat == true else { return }
+                        firstVisibleID = firstID
+                        store.replaceVisible(visible)
                     }
-                    .onChange(of: store.messages.last?.id) { id in
-                        if let id = id { withAnimation { reader.scrollTo(id, anchor: .bottom) } }
+                }
+                .onPreferenceChange(MessageBottom.self) { nearBottom = $0 <= viewport.size.height + 72 }
+                .onChange(of: store.messages.last?.id) { id in
+                    guard id != nil else { return }
+                    if !didInitialScroll || nearBottom || store.messages.last?.outgoing == true {
+                        scrollToBottom(reader, animated: didInitialScroll); didInitialScroll = true
+                    }
+                }
+                .onChange(of: viewport.size.height) { _ in if nearBottom { scrollToBottom(reader, animated: false) } }
+                .overlay(alignment: .bottomTrailing) {
+                    if !nearBottom && !store.messages.isEmpty {
+                        Button { scrollToBottom(reader, animated: true) } label: {
+                            Image(systemName: "arrow.down").font(.body.weight(.semibold)).foregroundColor(ChatTheme.accent)
+                                .frame(width: 44, height: 44).modifier(GlassSurface(radius: 22))
+                        }.padding(12).accessibilityLabel("滚动到最新消息")
                     }
                 }
             }
-            ErrorNotice().padding(.horizontal)
-            HStack(alignment: .bottom) {
-                TextField("发送消息…", text: $text).inputSurface()
-                Button { let outgoing = text; Task { if await store.send(outgoing), text == outgoing { text = "" } } }
-                    label: { Image(systemName: "arrow.up.circle.fill").font(.system(size: 36)).foregroundColor(ChatTheme.accent) }
-                    .disabled(store.busy || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            }.padding(12).background(Color(.systemBackground))
         }
-        .navigationTitle(chat.title)
-        .toolbar { ToolbarItem(placement: .navigationBarLeading) { Button { text = ""; store.back() } label: { Label("会话", systemImage: "chevron.left") } } }
-        .onDisappear { text = ""; store.replaceVisible([]) }
+        .background(ChatTheme.chatCanvas.ignoresSafeArea())
+        .safeAreaInset(edge: .bottom, spacing: 0) { composer }
+        .navigationTitle("").navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .navigationBarLeading) {
+                Button { clearDraft(); store.back() } label: { Label("聊天", systemImage: "chevron.left") }.accessibilityLabel("返回聊天列表")
+            }
+            ToolbarItem(placement: .principal) {
+                HStack(spacing: 9) {
+                    Avatar(title: chat.title, size: 32)
+                    Text(chat.title).font(.headline).lineLimit(1)
+                }.accessibilityElement(children: .combine)
+            }
+            ToolbarItem(placement: .navigationBarTrailing) {
+                if store.loadingMessages { ProgressView().scaleEffect(0.8).accessibilityLabel("正在同步消息") }
+            }
+        }
+        .onAppear { visibleLifecycle = UUID(); viewIsActive = true }
+        .onDisappear { viewIsActive = false; visibleLifecycle = UUID(); clearDraft(); store.replaceVisible([]) }
+        .onChange(of: scenePhase) {
+            if $0 != .active { viewIsActive = false; visibleLifecycle = UUID(); clearDraft(); store.replaceVisible([]) }
+        }
+    }
+    @ViewBuilder private var messagePlaceholder: some View {
+        if store.loadingMessages { ProgressView("正在载入消息…").font(.subheadline) }
+        else {
+            VStack(spacing: 12) {
+                Image(systemName: store.errorMessage == nil ? "bubble.left" : "wifi.exclamationmark").font(.system(size: 34, weight: .light)).foregroundColor(ChatTheme.accent)
+                Text(store.errorMessage == nil ? "还没有文字消息" : "消息暂时无法加载").font(.headline)
+                if store.errorMessage != nil { Button("重新加载") { Task { await store.refreshCurrentChat() } }.frame(minHeight: 44) }
+            }
+        }
+    }
+    private var composer: some View {
+        VStack(spacing: 8) {
+            ErrorNotice()
+            HStack(alignment: .bottom, spacing: 8) {
+                ZStack(alignment: .topLeading) {
+                    if text.isEmpty {
+                        Text("消息").font(.body).foregroundColor(.secondary).padding(.horizontal, 12).padding(.top, 10).allowsHitTesting(false)
+                    }
+                    ComposerTextView(text: $text, focused: $composerFocused, height: $composerHeight)
+                        .frame(height: composerHeight).accessibilityIdentifier("chat.composer")
+                }.frame(maxWidth: .infinity)
+                Button(action: send) {
+                    Group {
+                        if store.busy { ProgressView().tint(.white) }
+                        else { Image(systemName: "arrow.up").font(.system(size: 19, weight: .bold)) }
+                    }.foregroundColor(.white).frame(width: 44, height: 44)
+                        .background(canSend || store.busy ? ChatTheme.actionFill : Color(.tertiaryLabel), in: Circle())
+                }.buttonStyle(.plain).disabled(!canSend).accessibilityLabel("发送消息").accessibilityIdentifier("chat.send")
+            }.padding(6).modifier(GlassSurface(radius: 28))
+            if text.utf16.count > 3600 {
+                Text("\(text.utf16.count) / 4096").font(.caption2).monospacedDigit()
+                    .foregroundColor(text.utf16.count > 4096 ? .red : .secondary).frame(maxWidth: .infinity, alignment: .trailing)
+            }
+        }.padding(.horizontal, 12).padding(.top, 7).padding(.bottom, 8)
+    }
+    private func startsDay(at index: Int) -> Bool {
+        index == 0 || !Calendar.current.isDate(Date(timeIntervalSince1970: store.messages[index - 1].date), inSameDayAs: Date(timeIntervalSince1970: store.messages[index].date))
+    }
+    private func dayLabel(_ timestamp: Double) -> some View {
+        Text(Date(timeIntervalSince1970: timestamp).formatted(date: .abbreviated, time: .omitted))
+            .font(.caption2.weight(.medium)).foregroundColor(.secondary).padding(.horizontal, 10).padding(.vertical, 5)
+            .background(ChatTheme.surface.opacity(0.9), in: Capsule()).padding(.vertical, 9)
+    }
+    private func scrollToBottom(_ reader: ScrollViewProxy, animated: Bool) {
+        withAnimation(animated && !reduceMotion ? .easeOut(duration: 0.2) : nil) { reader.scrollTo(bottomID, anchor: .bottom) }
+    }
+    private func loadEarlier(_ reader: ScrollViewProxy) {
+        let anchor = firstVisibleID
+        let previousFirst = store.messages.first?.id
+        let lifecycle = visibleLifecycle
+        Task {
+            await store.loadMore()
+            await Task.yield()
+            guard viewIsActive, lifecycle == visibleLifecycle, store.chat?.id == chat.id,
+                  store.messages.first?.id != previousFirst, let anchor = anchor,
+                  store.messages.contains(where: { $0.id == anchor }) else { return }
+            withAnimation(nil) { reader.scrollTo(anchor, anchor: .top) }
+        }
+    }
+    private func send() {
+        guard canSend else { return }
+        let outgoing = text
+        Task { if await store.send(outgoing), text == outgoing { text = "" } }
+    }
+    private func clearDraft() { text = ""; composerFocused = false }
+}
+
+private struct MessageBubble: View {
+    let message: Message
+    var body: some View {
+        HStack(alignment: .bottom, spacing: 0) {
+            if message.outgoing { Spacer(minLength: 48) }
+            VStack(alignment: .trailing, spacing: 5) {
+                Text(message.text).font(.body).textSelection(.enabled).multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 4) {
+                    Text(Date(timeIntervalSince1970: message.date).formatted(date: .omitted, time: .shortened))
+                    if message.status == "pending" { Image(systemName: "clock"); Text("发送中") }
+                    else if message.status == "failed" { Image(systemName: "exclamationmark.circle"); Text("发送失败") }
+                }.font(.caption2).foregroundColor(message.status == "failed" ? .red : .secondary)
+            }
+            .padding(.horizontal, 12).padding(.vertical, 9)
+            .background(message.outgoing ? ChatTheme.outgoing : ChatTheme.surface, in: RoundedRectangle(cornerRadius: 17, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 17).stroke(Color.primary.opacity(0.025), lineWidth: 0.5))
+            if !message.outgoing { Spacer(minLength: 48) }
+        }.accessibilityElement(children: .combine)
+    }
+}
+
+// UITextView preserves multiline editing and selection on the iOS 15 fallback as well.
+private struct ComposerTextView: UIViewRepresentable {
+    @Binding var text: String
+    @Binding var focused: Bool
+    @Binding var height: CGFloat
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+    func makeUIView(context: Context) -> UITextView {
+        let view = UITextView()
+        view.delegate = context.coordinator
+        view.backgroundColor = .clear
+        view.font = .preferredFont(forTextStyle: .body)
+        view.adjustsFontForContentSizeCategory = true
+        view.textColor = .label
+        view.tintColor = UIColor(ChatTheme.accent)
+        view.textContainerInset = UIEdgeInsets(top: 10, left: 12, bottom: 10, right: 10)
+        view.textContainer.lineFragmentPadding = 0
+        view.isScrollEnabled = false
+        view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        view.accessibilityLabel = "消息"
+        return view
+    }
+    func updateUIView(_ view: UITextView, context: Context) {
+        context.coordinator.parent = self
+        if view.text != text { view.text = text }
+        if !focused && view.isFirstResponder { view.resignFirstResponder() }
+        context.coordinator.resize(view)
+    }
+    final class Coordinator: NSObject, UITextViewDelegate {
+        var parent: ComposerTextView
+        init(_ parent: ComposerTextView) { self.parent = parent }
+        func textViewDidChange(_ view: UITextView) { parent.text = view.text; resize(view) }
+        func textViewDidBeginEditing(_ view: UITextView) { parent.focused = true }
+        func textViewDidEndEditing(_ view: UITextView) { parent.focused = false }
+        func resize(_ view: UITextView) {
+            let width = view.bounds.width > 0 ? view.bounds.width : 240
+            let natural = view.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height
+            let maximum = max(126, (view.font?.lineHeight ?? 22) * 5 + 20)
+            let next = min(maximum, max(42, natural))
+            view.isScrollEnabled = natural > maximum
+            guard abs(parent.height - next) > 0.5 else { return }
+            DispatchQueue.main.async { [weak self] in self?.parent.height = next }
+        }
     }
 }
 
 struct AccountScreen: View {
     @EnvironmentObject private var store: SessionStore
-    @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
+    @Environment(\.scenePhase) private var scenePhase
     @State private var confirmInstall = false
+    @State private var pendingInstallURL: URL?
+    @State private var confirmLogout = false
+    @State private var checkingUpdate = false
+    @State private var key = ""
+    @FocusState private var keyFocused: Bool
+    private var expiry: Double? {
+        guard store.auth?.user?.account_id != nil else { return nil }
+        return store.auth?.expires_at ?? store.auth?.user?.license_expires_at
+    }
     var body: some View {
-        NavigationView {
-            List {
+        List {
+            Section {
+                HStack(spacing: 16) {
+                    Avatar(title: store.auth?.user?.username ?? "我", size: 64)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(store.auth?.user?.username ?? "我的账号").font(.title3.bold())
+                        Label("桥聊账号", systemImage: "person.crop.circle").font(.subheadline).foregroundColor(.secondary)
+                    }
+                }.padding(.vertical, 9)
+                if let expiry = expiry {
+                    settingsValue("有效期至", symbol: "clock", value: Date(timeIntervalSince1970: expiry).formatted(date: .abbreviated, time: .shortened))
+                }
+            } header: { Text("账号") }
+            if store.auth?.canActivate == true {
                 Section {
-                    HStack(spacing: 16) {
-                        ChatMark(size: 52)
-                        VStack(alignment: .leading, spacing: 5) {
-                            Text(store.auth?.user?.username ?? "我的账号").font(.title3.bold())
-                            Text("桥聊账号").font(.caption).foregroundColor(.secondary)
-                        }
-                    }.padding(.vertical, 12)
+                    Text("绑定管理员提供的卡密后，系统会为你分配可用账号。").font(.subheadline).foregroundColor(.secondary)
+                    SecureField("输入卡密", text: $key).textInputAutocapitalization(.never).disableAutocorrection(true)
+                        .focused($keyFocused).submitLabel(.go).onSubmit(activate).frame(minHeight: 44)
+                        .accessibilityIdentifier("settings.activationCode")
+                    Button(action: activate) {
+                        HStack(spacing: 8) {
+                            if store.busy { ProgressView() }
+                            Text("绑定并开通聊天")
+                        }.frame(maxWidth: .infinity, minHeight: 40)
+                    }.disabled(key.isEmpty || store.busy).accessibilityIdentifier("settings.activate")
+                } header: { Text("绑定卡密") }
+                  footer: { Text("绑定成功后开始计时；暂无可用账号时，卡密不会被消耗。") }
+            } else if store.auth?.canChat != true {
+                Section {
+                    Label(store.auth?.waitingTitle ?? "正在确认账号状态", systemImage: "hourglass").font(.headline)
+                    Text(store.auth?.waitingDetail ?? "请稍后刷新账号状态。").font(.subheadline).foregroundColor(.secondary)
+                    Button("刷新账号状态") { key = ""; keyFocused = false; Task { await store.refreshStatus() } }
+                        .disabled(store.busy).frame(minHeight: 36)
+                } header: { Text("服务状态") }
+            }
+            Section {
+                settingsValue("当前版本", symbol: "app.badge", value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.4.0")
+                Button {
+                    checkingUpdate = true
+                    Task { await store.checkUpdate(); checkingUpdate = false }
+                } label: {
+                    HStack {
+                        SettingsIcon(symbol: "arrow.down.circle", color: ChatTheme.actionFill)
+                        Text("检查安装包更新").foregroundColor(.primary)
+                        Spacer()
+                        if checkingUpdate { ProgressView() }
+                        else { Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundColor(Color(.tertiaryLabel)) }
+                    }.frame(minHeight: 36)
+                }.disabled(checkingUpdate)
+                if !store.updateDescription.isEmpty { Text(store.updateDescription).font(.footnote).foregroundColor(.secondary) }
+                if store.installURL != nil {
+                    Button { pendingInstallURL = store.installURL; confirmInstall = true } label: { Label("打开安装页面", systemImage: "safari") }.frame(minHeight: 36)
                 }
-                Section("版本与更新") {
-                    Text("BridgeChat \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.3.0")（\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "7")）")
-                    Button("检查签名安装包更新") { Task { await store.checkUpdate() } }
-                    if !store.updateDescription.isEmpty { Text(store.updateDescription).font(.footnote) }
-                    if store.installURL != nil { Button("打开安装页面") { confirmInstall = true } }
-                    Text("iOS 更新由有效签名证书与描述文件分发，需由你在系统中确认安装。").font(.footnote).foregroundColor(.secondary)
-                }
-                Section { ErrorNotice(); Button("退出登录", role: .destructive) { dismiss(); Task { await store.logout() } } }
-            }.listStyle(.insetGrouped).navigationTitle("我的账号").toolbar { ToolbarItem(placement: .navigationBarTrailing) { Button("完成") { dismiss() } } }
-                .alert("打开签名安装页面？", isPresented: $confirmInstall) {
-                    Button("取消", role: .cancel) { }
-                    Button("继续") { if let url = store.installURL { openURL(url) } }
-                } message: { Text("Safari 将打开你服务器上的安装页。是否安装仍由 iOS 系统确认。") }
+            } header: { Text("版本与更新") }
+            Section {
+                Label("账号会话由服务器托管", systemImage: "server.rack").font(.subheadline)
+                Text("消息经服务器转发。退出登录后，本机聊天内容与登录凭据会被清除。").font(.footnote).foregroundColor(.secondary)
+            } header: { Text("隐私与会话") }
+            if store.errorMessage != nil { Section { ErrorNotice().listRowInsets(EdgeInsets()) } }
+            Section {
+                Button("退出登录", role: .destructive) { confirmLogout = true }.frame(maxWidth: .infinity, minHeight: 36)
+            } footer: {
+                Text("桥聊 · 使用 Telegram API 的第三方客户端").frame(maxWidth: .infinity).multilineTextAlignment(.center).padding(.top, 12)
+            }
         }
+        .listStyle(.insetGrouped).dismissKeyboardOnScroll().navigationTitle("设置").navigationBarTitleDisplayMode(.large)
+        .alert("打开签名安装页面？", isPresented: $confirmInstall) {
+            Button("取消", role: .cancel) { pendingInstallURL = nil }
+            Button("继续") {
+                if let url = pendingInstallURL, url == store.installURL { openURL(url) }
+                pendingInstallURL = nil
+            }
+        } message: { Text("Safari 将打开你服务器上的安装页。是否安装仍由 iOS 系统确认。") }
+        .confirmationDialog("退出当前账号？", isPresented: $confirmLogout, titleVisibility: .visible) {
+            Button("退出登录", role: .destructive) { key = ""; Task { await store.logout() } }
+            Button("取消", role: .cancel) { }
+        } message: { Text("本机聊天内容会被清除，下次需要重新登录。") }
+        .onDisappear { clearPrivateInput() }
+        .onChange(of: store.auth?.canActivate) { if $0 != true { key = ""; keyFocused = false } }
+        .onChange(of: scenePhase) { if $0 != .active { clearPrivateInput() } }
+    }
+    private func activate() {
+        guard store.auth?.canActivate == true, !key.isEmpty, !store.busy else { return }
+        let submittedKey = key; key = ""; keyFocused = false
+        Task { await store.activate(submittedKey) }
+    }
+    private func clearPrivateInput() { key = ""; keyFocused = false; confirmInstall = false; pendingInstallURL = nil; confirmLogout = false }
+    private func settingsValue(_ title: String, symbol: String, value: String) -> some View {
+        HStack(spacing: 10) {
+            SettingsIcon(symbol: symbol, color: ChatTheme.actionFill)
+            Text(title).font(.body)
+            Spacer(minLength: 12)
+            Text(value).font(.subheadline).foregroundColor(.secondary).multilineTextAlignment(.trailing)
+        }.frame(minHeight: 36).accessibilityElement(children: .combine)
+    }
+}
+
+private struct SettingsIcon: View {
+    let symbol: String
+    let color: Color
+    var body: some View {
+        Image(systemName: symbol).font(.system(size: 16, weight: .medium)).foregroundColor(.white)
+            .frame(width: 29, height: 29).background(color, in: RoundedRectangle(cornerRadius: 7)).accessibilityHidden(true)
     }
 }
 
 private enum ChatTheme {
-    static let accent = Color(red: 0.09, green: 0.55, blue: 0.55)
+    static let accent = Color(uiColor: UIColor { trait in
+        trait.userInterfaceStyle == .dark ? UIColor(red: 0.27, green: 0.65, blue: 1, alpha: 1) : UIColor(red: 0.03, green: 0.43, blue: 0.88, alpha: 1)
+    })
+    static let actionFill = Color(red: 0.03, green: 0.43, blue: 0.88)
     static let canvas = Color(.systemGroupedBackground)
-    static let ink = Color(.label)
-    static let muted = Color(.secondaryLabel)
+    static let surface = Color(.systemBackground)
+    static let chatCanvas = Color(uiColor: UIColor { trait in
+        trait.userInterfaceStyle == .dark ? UIColor(red: 0.075, green: 0.09, blue: 0.12, alpha: 1) : UIColor(red: 0.94, green: 0.96, blue: 0.985, alpha: 1)
+    })
+    static let outgoing = Color(uiColor: UIColor { trait in
+        trait.userInterfaceStyle == .dark ? UIColor(red: 0.08, green: 0.23, blue: 0.38, alpha: 1) : UIColor(red: 0.82, green: 0.91, blue: 1, alpha: 1)
+    })
+}
+
+private struct Avatar: View {
+    let title: String
+    let size: CGFloat
+    private var color: Color {
+        let palette: [Color] = [ChatTheme.accent, Color(red: 0.45, green: 0.38, blue: 0.82), Color(red: 0.15, green: 0.59, blue: 0.66), Color(red: 0.84, green: 0.47, blue: 0.24), Color(red: 0.69, green: 0.34, blue: 0.55)]
+        let value = title.unicodeScalars.reduce(0) { ($0 + Int($1.value)) % palette.count }
+        return palette[value]
+    }
+    var body: some View {
+        Text(String(title.trimmingCharacters(in: .whitespacesAndNewlines).prefix(1)).uppercased())
+            .font(.system(size: size * 0.39, weight: .semibold)).foregroundColor(.white).frame(width: size, height: size)
+            .background(LinearGradient(colors: [color.opacity(0.78), color], startPoint: .top, endPoint: .bottom), in: Circle()).accessibilityHidden(true)
+    }
 }
 
 private struct ChatMark: View {
     let size: CGFloat
     var body: some View {
         Image(systemName: "bubble.left.and.bubble.right.fill")
-            .font(.system(size: size * 0.42, weight: .semibold)).foregroundColor(.white)
-            .frame(width: size, height: size)
-            .background(LinearGradient(colors: [ChatTheme.accent, Color(red: 0.13, green: 0.38, blue: 0.54)], startPoint: .topLeading, endPoint: .bottomTrailing))
-            .clipShape(RoundedRectangle(cornerRadius: size * 0.28, style: .continuous))
+            .font(.system(size: size * 0.43, weight: .medium)).foregroundColor(.white).frame(width: size, height: size)
+            .background(LinearGradient(colors: [Color(red: 0.21, green: 0.67, blue: 1), ChatTheme.accent], startPoint: .topLeading, endPoint: .bottomTrailing))
+            .clipShape(RoundedRectangle(cornerRadius: size * 0.27, style: .continuous)).accessibilityHidden(true)
+    }
+}
+
+// Glass is reserved for navigation and controls; message content keeps a stable surface.
+private struct GlassSurface: ViewModifier {
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let radius: CGFloat
+    @ViewBuilder func body(content: Content) -> some View {
+        if reduceTransparency {
+            content.background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: radius, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: radius).stroke(Color.primary.opacity(0.09), lineWidth: 0.5))
+        } else {
+            if #available(iOS 26.0, *) {
+                content.glassEffect(reduceMotion ? Glass.regular : Glass.regular.interactive(), in: RoundedRectangle(cornerRadius: radius, style: .continuous))
+            } else {
+                content.background(.regularMaterial, in: RoundedRectangle(cornerRadius: radius, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: radius).stroke(Color.primary.opacity(0.06), lineWidth: 0.5))
+            }
+        }
     }
 }
 
 private struct ChatPrimaryButtonStyle: ButtonStyle {
     @Environment(\.isEnabled) private var enabled
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label.font(.system(size: 16, weight: .semibold)).foregroundColor(.white)
-            .frame(maxWidth: .infinity).padding(.vertical, 15)
-            .background(enabled ? ChatTheme.accent : ChatTheme.accent.opacity(0.42))
-            .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+        configuration.label.font(.body.weight(.semibold)).foregroundColor(.white).frame(maxWidth: .infinity).frame(minHeight: 52)
+            .background(enabled ? ChatTheme.actionFill : ChatTheme.actionFill.opacity(0.4), in: RoundedRectangle(cornerRadius: 15, style: .continuous))
             .opacity(configuration.isPressed ? 0.8 : 1)
     }
 }
 
-private extension View {
-    func autocorrectionDisabledCompat() -> some View { disableAutocorrection(true) }
-    func inputSurface() -> some View {
-        padding(14).background(ChatTheme.canvas).clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-    }
-    func cardSurface() -> some View {
-        background(Color(.systemBackground)).clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).stroke(ChatTheme.muted.opacity(0.08), lineWidth: 1))
+private struct ChatRowButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label.background(configuration.isPressed ? Color(.secondarySystemBackground) : Color.clear)
     }
 }
+
+private extension View {
+    func inputSurface() -> some View {
+        padding(.horizontal, 14).frame(minHeight: 52).background(ChatTheme.surface, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+    }
+    @ViewBuilder func dismissKeyboardOnScroll() -> some View {
+        if #available(iOS 16.0, *) { scrollDismissesKeyboard(.interactively) }
+        else { self }
+    }
+}
+
