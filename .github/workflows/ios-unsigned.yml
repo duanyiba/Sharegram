@@ -92,6 +92,8 @@ jobs:
             ${{ steps.build.outputs.build_root }}/simulator-build.log
             ${{ steps.build.outputs.build_root }}/simulator-selection.json
             ${{ steps.build.outputs.build_root }}/simctl-ui-help.txt
+            ${{ steps.build.outputs.build_root }}/simctl-io-help.txt
+            ${{ steps.build.outputs.build_root }}/preview-cleanup.json
             ${{ steps.build.outputs.build_root }}/preview-cases.jsonl
             ${{ steps.build.outputs.build_root }}/preview-ocr-build.log
             ${{ steps.build.outputs.build_root }}/fixture-build.log

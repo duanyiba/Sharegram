@@ -3,6 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 artifact_dir="$1"
 build_root="$2"
+xcrun simctl help io > "$artifact_dir/fixture-simctl-io-help.txt" 2>&1
 
 # This separate simulator-only host renders the real views with isolated data.
 # It never modifies the production target, calls login, or saves a real token.
@@ -94,7 +95,7 @@ for screen in chats-light chats-dark chats-unbound settings-unbound settings-bou
   xcrun simctl terminate "$device" app.bridgechat.ios.preview >/dev/null 2>&1 || true
   SIMCTL_CHILD_BRIDGECHAT_FIXTURE_SCREEN="$screen" xcrun simctl launch "$device" app.bridgechat.ios.preview -AppleLanguages '(zh-Hans)' -AppleLocale zh_CN
   sleep 3
-  xcrun simctl io "$device" screenshot "$artifact_dir/ios-fixture-$screen.png"
+  xcrun simctl io "$device" screenshot --display=1 "$artifact_dir/ios-fixture-$screen.png"
 done
 python3 - "$PWD" "$build_root" "$artifact_dir" <<'PY'
 from pathlib import Path
@@ -105,6 +106,7 @@ assert digest == (build/'fixture-production-ui.sha256').read_text('ascii')
 files = sorted(artifacts.glob('ios-fixture-*.png'))
 assert len(files) == 14 and all(p.stat().st_size > 10000 for p in files)
 report = {'ok':True, 'production_source_unchanged':True, 'production_ui_sha256':digest,
+          'screenshot_display':1,
           'scope':'Separate simulator-only fixture host. Real UI views, synthetic visual data. Not real account authorization; fixture host is excluded from the delivered IPA.',
           'screenshots':{p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in files}}
 (artifacts/'fixture-preview-validation.json').write_text(json.dumps(report,indent=2),encoding='utf-8')

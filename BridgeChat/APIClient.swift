@@ -105,7 +105,7 @@ struct AuthReply: Decodable {
     var contentDescription: String {
         switch licenseKind {
         case .exclusive: return "专属卡显示 Telegram 账号原有的好友和会话。"
-        case .timed: return "时长卡仅显示本次激活后的新增记录，不导入激活前的旧内容。"
+        case .timed: return "时长卡仅显示当前使用范围内的新记录，不导入此前旧内容。"
         case nil: return "正在确认卡类型与数据范围。"
         }
     }

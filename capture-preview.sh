@@ -14,6 +14,8 @@ xcodebuild build -project BridgeChat.xcodeproj -scheme BridgeChat -configuration
 xcrun simctl list runtimes -j > "$build_root/simulator-runtimes.json"
 xcrun simctl list devicetypes -j > "$build_root/simulator-types.json"
 xcrun simctl help ui > "$build_root/simctl-ui-help.txt" 2>&1
+xcrun simctl help io > "$build_root/simctl-io-help.txt" 2>&1
+cp "$build_root/simctl-io-help.txt" "$artifact_dir/simctl-io-help.txt"
 touch "$build_root/preview-created-devices.txt"
 cleanup() {
   python3 - "$build_root" <<'PY'
@@ -46,11 +48,11 @@ runtimes = [r for r in json.loads((root/'simulator-runtimes.json').read_text())[
             and int(r['version'].split('.')[0]) >= minimum]
 if not runtimes:
     raise SystemExit(f'No available iOS {minimum}+ runtime; native glass screenshots are required.')
-runtime = max(runtimes, key=lambda r: tuple(map(int, r['version'].split('.'))))
+runtimes.sort(key=lambda r: tuple(map(int, r['version'].split('.'))), reverse=True)
 types = json.loads((root/'simulator-types.json').read_text())['devicetypes']
 phones = {d['name']: d for d in types if d['name'].startswith('iPhone')}
 created_path = root/'preview-created-devices.txt'
-diagnostics = {'runtime': runtime['identifier'], 'runtime_version': runtime['version'],
+diagnostics = {'available_runtimes': [{'identifier': r['identifier'], 'version': r['version']} for r in runtimes],
                'available_iphone_types': sorted(phones), 'attempts': []}
 def save_diagnostics():
     data = json.dumps(diagnostics, indent=2)
@@ -64,8 +66,10 @@ def text_tail(value):
     if isinstance(value, bytes):
         value = value.decode('utf-8', errors='replace')
     return (value or '')[-4000:]
-def record(role, name, result, stage, outcome=None):
+def record(role, name, result, stage, outcome=None, runtime=None):
     item = {'role': role, 'device': name, 'result': result, 'stage': stage}
+    if runtime is not None:
+        item.update(runtime=runtime['identifier'], runtime_version=runtime['version'])
     if outcome is not None:
         item.update(returncode=getattr(outcome, 'returncode', None),
                     stdout=text_tail(getattr(outcome, 'stdout', '')),
@@ -82,37 +86,43 @@ def create(role, candidates):
         if name not in phones:
             attempts.append(record(role, name, 'device_type_not_installed', 'select'))
             continue
-        try:
-            result = subprocess.run(['xcrun', 'simctl', 'create', f'BridgeChat-{role}-{os.getpid()}',
-                                     phones[name]['identifier'], runtime['identifier']], text=True,
-                                    capture_output=True, timeout=30)
-        except subprocess.TimeoutExpired as error:
-            attempts.append(record(role, name, 'create_timeout', 'create', error))
-            continue
-        if result.returncode:
-            attempts.append(record(role, name, 'create_failed', 'create', result))
-            continue
-        device = result.stdout.strip()
-        with created_path.open('a') as output:
-            output.write(device+'\n')
-        # create may accept a hardware/runtime combination that cannot boot.
-        stage = 'boot'
-        try:
-            subprocess.run(['xcrun', 'simctl', 'boot', device], check=True, text=True, capture_output=True, timeout=30)
-            stage = 'bootstatus'
-            subprocess.run(['xcrun', 'simctl', 'bootstatus', device, '-b'], check=True, text=True, capture_output=True, timeout=150)
-        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
-            attempts.append(record(role, name, 'could_not_boot', stage, error))
-            # Owned failed devices are cleaned by the bounded EXIT handler.
-            continue
-        # Keep this verified device booted for installation and every capture.
-        # Repeated shutdown/boot cycles can hang CoreSimulator on hosted runners.
-        record(role, name, 'selected', 'bootstatus')
-        return {'udid': device, 'name': name, 'device_type': phones[name]['identifier'],
-                'runtime': runtime['identifier'], 'runtime_version': runtime['version'], 'attempts': attempts}
+        # A newest runtime may support only one hardware family (for example Duo).
+        # Try every installed supported runtime for each preferred phone before
+        # falling back to a different phone or a device with multiple displays.
+        for runtime in runtimes:
+            try:
+                result = subprocess.run(['xcrun', 'simctl', 'create', f'BridgeChat-{role}-{os.getpid()}',
+                                         phones[name]['identifier'], runtime['identifier']], text=True,
+                                        capture_output=True, timeout=30)
+            except subprocess.TimeoutExpired as error:
+                attempts.append(record(role, name, 'create_timeout', 'create', error, runtime))
+                continue
+            if result.returncode:
+                attempts.append(record(role, name, 'create_failed', 'create', result, runtime))
+                continue
+            device = result.stdout.strip()
+            with created_path.open('a') as output:
+                output.write(device+'\n')
+            # create may accept a hardware/runtime combination that cannot boot.
+            stage = 'boot'
+            try:
+                subprocess.run(['xcrun', 'simctl', 'boot', device], check=True, text=True, capture_output=True, timeout=30)
+                stage = 'bootstatus'
+                subprocess.run(['xcrun', 'simctl', 'bootstatus', device, '-b'], check=True, text=True, capture_output=True, timeout=150)
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+                attempts.append(record(role, name, 'could_not_boot', stage, error, runtime))
+                # Owned failed devices are cleaned by the bounded EXIT handler.
+                continue
+            # Keep this verified device booted for installation and every capture.
+            # Repeated shutdown/boot cycles can hang CoreSimulator on hosted runners.
+            record(role, name, 'selected', 'bootstatus', runtime=runtime)
+            return {'udid': device, 'name': name, 'device_type': phones[name]['identifier'],
+                    'runtime': runtime['identifier'], 'runtime_version': runtime['version'],
+                    'screenshot_display': 1, 'attempts': attempts}
     raise SystemExit(f'Could not boot a dedicated {role} iPhone simulator.')
 primary_names = ['iPhone 17', 'iPhone 18 Pro', 'iPhone 16', 'iPhone 17 Pro', 'iPhone 15']
-primary = create('standard', primary_names + sorted(set(phones)-set(primary_names)))
+fallback_names = sorted(set(phones)-set(primary_names), key=lambda name: ('Duo' in name, name))
+primary = create('standard', primary_names + fallback_names)
 # Publish the known-good standard selection now. An unavailable compact device
 # must not prevent the separate fixture host from inspecting real view layouts.
 selection = {'standard': primary, 'compact': None, 'compact_device_tested': False,
@@ -145,7 +155,7 @@ capture() {
   xcrun simctl terminate "$device" app.bridgechat.ios >/dev/null 2>&1 || true
   xcrun simctl launch "$device" app.bridgechat.ios -AppleLanguages '(zh-Hans)' -AppleLocale zh_CN
   sleep 4
-  xcrun simctl io "$device" screenshot "$artifact_dir/ios-login-$case_name.png"
+  xcrun simctl io "$device" screenshot --display=1 "$artifact_dir/ios-login-$case_name.png"
   python3 - "$build_root" "$artifact_dir" "$role" "$case_name" "$appearance" "$content_size" <<'PY'
 from pathlib import Path
 import json, subprocess, sys
@@ -155,6 +165,7 @@ device = json.loads((root/'simulator-selection.json').read_text())[role]
 def actual(setting):
     return subprocess.check_output(['xcrun', 'simctl', 'ui', device['udid'], setting], text=True).strip()
 row = {'case': case, 'role': role, 'device': device['name'], 'runtime': device['runtime_version'],
+       'screenshot_display': 1,
        'appearance': appearance, 'content_size': size, 'actual_appearance': actual('appearance'),
        'actual_content_size': actual('content_size'), 'screenshot': f'ios-login-{case}.png'}
 if role == 'compact':

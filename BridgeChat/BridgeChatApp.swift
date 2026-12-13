@@ -313,7 +313,7 @@ struct ChatListScreen: View {
         if unreadOnly { return "当前会话没有未读消息。" }
         if store.errorMessage != nil { return "检查网络后重试，已有账号状态会保留。" }
         return store.auth?.licenseKind == .timed
-            ? "本次激活后的新增会话会显示在这里，激活前的旧记录不会导入。"
+            ? "当前使用范围内的新会话会显示在这里，不导入此前旧内容。"
             : "此专属账号原有的 Telegram 会话会显示在这里，下拉可以刷新。"
     }
     private func filter(_ title: String, active: Bool, action: @escaping () -> Void) -> some View {
@@ -457,7 +457,7 @@ struct ContactsScreen: View {
                 Text(!query.isEmpty ? "没有找到好友" : contactError != nil ? "暂时无法加载好友" : "暂无好友")
                     .font(.title3.weight(.semibold))
                 Text(!query.isEmpty ? "试试其他姓名或用户名。" : contactError != nil ? "检查网络后重新同步。" : store.auth?.licenseKind == .timed
-                     ? "本次激活后新增的好友会显示在这里，不导入激活前的原有联系人。"
+                     ? "当前使用范围内新增的好友会显示在这里，不导入此前旧内容。"
                      : "此专属账号原有的 Telegram 联系人会显示在这里，下拉可以刷新。")
                     .font(.subheadline).foregroundColor(.secondary).multilineTextAlignment(.center)
                 if !query.isEmpty {
@@ -488,7 +488,7 @@ private struct AddContactScreen: View {
                     Text("可以输入 @ 开头的用户名。添加后，此人会成为当前 Telegram 账号的联系人；不会自动发送消息。")
                         .font(.footnote).foregroundColor(.secondary)
                     if store.auth?.licenseKind == .timed {
-                        Text("时长卡仅展示本次激活后的新增记录，添加好友不会导入旧消息。")
+                        Text("时长卡仅显示当前使用范围内的新记录，不导入此前旧内容；添加好友不会导入旧消息。")
                             .font(.footnote).foregroundColor(.secondary)
                     }
                 } header: { Text("按用户名添加") }
@@ -694,7 +694,7 @@ struct ChatScreen: View {
                 Image(systemName: store.errorMessage == nil ? "bubble.left" : "wifi.exclamationmark").font(.system(size: 34, weight: .light)).foregroundColor(ChatTheme.accent)
                 Text(store.errorMessage == nil ? "还没有文字消息" : "消息暂时无法加载").font(.headline)
                 if store.errorMessage == nil && store.auth?.licenseKind == .timed {
-                    Text("这里只显示本次激活后产生的消息。").font(.subheadline).foregroundColor(.secondary)
+                    Text("这里只显示当前使用范围内的新消息，不导入此前旧内容。").font(.subheadline).foregroundColor(.secondary)
                         .multilineTextAlignment(.center)
                 }
                 if store.errorMessage != nil { Button("重新加载") { Task { await store.refreshCurrentChat() } }.frame(minHeight: 44) }
@@ -857,7 +857,7 @@ struct AccountScreen: View {
                 }
                 if store.auth?.hasReservedAccount == true {
                     settingsValue("专属账号归属", symbol: "person.crop.circle.badge.checkmark", value: "已保留")
-                    Text("到期后仍保留专属账号归属，但需绑定有效卡密恢复使用；保留归属不会延长使用期限。")
+                    Text("到期后保留专属账号归属，绑定有效卡密可恢复使用；管理员显式转换账号成功后可解除该归属。")
                         .font(.footnote).foregroundColor(.secondary)
                 }
             } header: { Text("账号") }
