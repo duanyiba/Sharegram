@@ -84,3 +84,11 @@ let preparing = try decode(pending)
 check(!preparing.canChat && !preparing.canActivate && preparing.waitingTitle == "正在准备数据范围", "baseline preparation remains waiting")
 print("PASS: \(checked) decoded service and content-policy checks")
 
+let legacyChat = try JSONDecoder().decode(Chat.self, from: Data(#"{"id":"10","title":"Chat","last_message":"","unread_count":0}"#.utf8))
+precondition(!legacyChat.isPinned, "missing optional pin flag defaults to unpinned")
+let pinnedChat = try JSONDecoder().decode(Chat.self, from: Data(#"{"id":"10","title":"Chat","last_message":"","unread_count":0,"is_pinned":true}"#.utf8))
+precondition(pinnedChat.isPinned, "pin flag decodes from server response")
+let unpinnedChat = try JSONDecoder().decode(Chat.self, from: Data(#"{"id":"10","title":"Chat","last_message":"","unread_count":0,"is_pinned":false}"#.utf8))
+precondition(!unpinnedChat.isPinned, "false pin flag remains unpinned")
+print("PASS: 3 decoded chat pin metadata checks")
+

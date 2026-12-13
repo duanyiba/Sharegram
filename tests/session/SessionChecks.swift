@@ -34,6 +34,12 @@ import Foundation
     static var renewalKeys: [String] = []
     static var renewalTokens: [String] = []
     static var renewReplyScope: String?
+    static var chatPinned = false
+    static var chatDeleted = false
+    static var failChatAction = false
+    static var holdNextChatAction = false
+    static var heldChatAction: CheckedContinuation<Data, Error>?
+    static var chatActions: [String] = []
     static var failChats = false
     static var holdNextChats = false
     static var heldChats: CheckedContinuation<Data, Error>?
@@ -58,7 +64,7 @@ import Foundation
     func sameOriginInstallURL(_ raw: String) -> URL? { nil }
     static func json(_ value: Any) -> Data { try! JSONSerialization.data(withJSONObject: value) }
     static var messages: Data { json(["messages":[["id":"101", "chat_id":"10", "text":"Isolated test message", "outgoing":false, "date":1]], "has_more":false]) }
-    static var chats: Data { json(["chats":[["id":"10", "title":"Isolated conversation", "last_message":"Test", "unread_count":1]]]) }
+    static var chats: Data { json(["chats":[["id":"10", "title":"Isolated conversation", "last_message":chatDeleted ? "" : "Test", "unread_count":1, "is_pinned":chatPinned]]]) }
     static var sent: Data { json(["id":"102", "chat_id":"10", "text":"Test send", "outgoing":true, "date":2, "status":"sent"]) }
     static var authData: Data {
         let now = Date().timeIntervalSince1970
@@ -99,6 +105,16 @@ import Foundation
                 Self.holdNextRenewal = false; Self.heldRenewalData = renewal
                 data = try await withCheckedThrowingContinuation { Self.heldRenewal = $0 }
             } else { data = renewal }
+        } else if path == "v1/chats/10/pin" || path == "v1/chats/10/delete" {
+            precondition(method == "POST" && body?.count == 1)
+            Self.chatActions.append(path)
+            if Self.failChatAction { throw APIError(status: 409, message: "无法确认这些消息归属于当前用户。") }
+            if path.hasSuffix("/pin") { precondition(body?["pinned"] is Bool); Self.chatPinned = body?["pinned"] as! Bool }
+            else { precondition(body?["confirm"] as? Bool == true); Self.chatDeleted = true }
+            if Self.holdNextChatAction {
+                Self.holdNextChatAction = false
+                data = try await withCheckedThrowingContinuation { Self.heldChatAction = $0 }
+            } else { data = Self.json(["ok":true]) }
         } else if path == "v1/chats" {
             if Self.failChats { throw URLError(.notConnectedToInternet) }
             if Self.holdNextChats {
@@ -585,6 +601,88 @@ import Foundation
         check(!serverRejectedLease && store.phase == .signedOut && TokenVault.value == nil && store.contacts.isEmpty && store.messages.isEmpty,
               "server-confirmed inactive renewal immediately clears the local session")
         APIClient.failRenewal = false; APIClient.renewalFailureCode = "LICENSE_USED"
+        APIClient.fixedExpiry = Date().timeIntervalSince1970 + 600
+        await store.login(username: "tester", password: "isolated-password", register: false)
+        await store.refreshChats(); await store.refreshContacts()
+        let pinned = await store.setPinned(chat, pinned: true)
+        check(pinned && store.chats.first?.isPinned == true && store.contacts.count == 1 && store.chatActionID == nil,
+              "pin operation updates server-backed list without changing friends")
+        let unpinned = await store.setPinned(chat, pinned: false)
+        check(unpinned && store.chats.first?.isPinned == false, "unpin submits false and refreshes authoritative state")
+        APIClient.failChatAction = true
+        let originalPreview = store.chats.first?.last_message
+        let rejectedDeletion = await store.deleteChatMessages(chat)
+        check(!rejectedDeletion && store.chats.first?.last_message == originalPreview && store.contacts.count == 1 && store.errorMessage != nil,
+              "unproven message deletion reports server rejection and keeps content")
+        APIClient.failChatAction = false
+        let deleted = await store.deleteChatMessages(chat)
+        check(deleted && store.chats.first?.last_message == "" && store.contacts.count == 1 && APIClient.chatActions.last == "v1/chats/10/delete",
+              "confirmed message deletion refreshes preview and never removes friends")
+
+        APIClient.holdNextChatAction = true
+        let pendingPin = Task { await store.setPinned(chat, pinned: true) }
+        await eventually("pending chat action") { APIClient.heldChatAction != nil }
+        let actionCount = APIClient.chatActions.count
+        let duplicateDelete = await store.deleteChatMessages(chat)
+        check(!duplicateDelete && APIClient.chatActions.count == actionCount, "chat mutation prevents duplicate pin or delete requests")
+        APIClient.heldChatAction?.resume(returning: APIClient.json(["ok":true])); APIClient.heldChatAction = nil
+        let pendingPinAccepted = await pendingPin.value
+        check(pendingPinAccepted && store.chatActionID == nil, "chat action completion clears its operation identity")
+
+        APIClient.holdNextChats = true
+        let oldChatListData = APIClient.chats
+        let staleActionList = Task { await store.refreshChats() }
+        await eventually("old chat list before pin") { APIClient.heldChats != nil }
+        let unpinnedAfterList = await store.setPinned(chat, pinned: false)
+        APIClient.heldChats?.resume(returning: oldChatListData); APIClient.heldChats = nil
+        await staleActionList.value
+        check(unpinnedAfterList && store.chats.first?.isPinned == false,
+              "list requested before mutation cannot restore an old pinned state")
+
+        APIClient.holdNextChatAction = true
+        let departedAction = Task { await store.setPinned(chat, pinned: true) }
+        await eventually("departed chat action") { APIClient.heldChatAction != nil }
+        store.cancelChatAction()
+        APIClient.heldChatAction?.resume(returning: APIClient.json(["ok":true])); APIClient.heldChatAction = nil
+        let departedAccepted = await departedAction.value
+        check(!departedAccepted && store.chatActionID == nil && store.chats.first?.isPinned == false,
+              "leaving chat list ignores delayed mutation result")
+
+        APIClient.holdNextChatAction = true
+        let scopeAction = Task { await store.deleteChatMessages(chat) }
+        await eventually("scope chat action") { APIClient.heldChatAction != nil }
+        APIClient.contentScope = "post-action-scope"
+        await store.refreshStatus()
+        APIClient.heldChatAction?.resume(throwing: APIError(status: 409, message: "old scope failure")); APIClient.heldChatAction = nil
+        let scopeActionAccepted = await scopeAction.value
+        check(!scopeActionAccepted && store.auth?.content_scope == "post-action-scope" && store.chatActionID == nil && store.errorMessage == nil,
+              "scope change ignores old chat-action errors and clears action state")
+        await store.refreshChats()
+        APIClient.holdNextChatAction = true
+        let backgroundAction = Task { await store.setPinned(chat, pinned: false) }
+        await eventually("background chat action") { APIClient.heldChatAction != nil }
+        store.foregroundChanged(false)
+        APIClient.heldChatAction?.resume(returning: APIClient.json(["ok":true])); APIClient.heldChatAction = nil
+        let backgroundActionAccepted = await backgroundAction.value
+        check(!backgroundActionAccepted && store.chats.isEmpty && store.messages.isEmpty && store.chatActionID == nil,
+              "background clears list and rejects delayed mutation result")
+        store.foregroundChanged(true)
+        await eventually("post-action foreground list") { store.phase == .ready && !store.chats.isEmpty }
+        APIClient.holdNextChatAction = true
+        let replacedAction = Task { await store.setPinned(chat, pinned: true) }
+        await eventually("old token chat action") { APIClient.heldChatAction != nil }
+        await store.logout()
+        APIClient.sessionToken = "after-chat-action-session"
+        await store.login(username: "tester", password: "isolated-password", register: false)
+        APIClient.heldChatAction?.resume(throwing: APIError(status: 401, message: "old chat token")); APIClient.heldChatAction = nil
+        let replacedActionAccepted = await replacedAction.value
+        check(!replacedActionAccepted && store.phase == .ready && TokenVault.value == "after-chat-action-session",
+              "old chat-action unauthorized response cannot end replacement login")
+        await store.logout()
+        let deniedActionCount = APIClient.chatActions.count
+        let deniedAction = await store.deleteChatMessages(chat)
+        check(!deniedAction && APIClient.chatActions.count == deniedActionCount,
+              "signed-out user cannot submit message deletion")
         APIClient.fixedExpiry = nil; APIClient.shortExpiryDeadline = nil
         APIClient.licenseKind = "exclusive"; APIClient.contentPolicy = "telegram_full"
 

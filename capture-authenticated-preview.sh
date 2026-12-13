@@ -44,7 +44,7 @@ import UIKit
         let previews = ["新界面已经整理好了，一起看看。", "周六下午见，地点稍后确认。", "留白和阅读体验都很重要。", "这周分享一本喜欢的书。", "把想去的地方慢慢记录下来。", "今天的事情已经处理完成。"]
         if !unbound {
             fixture.chats = titles.enumerated().map { index, title in
-                Chat(id:String(10+index), title:title, last_message:previews[index], unread_count:index == 0 ? 3 : index == 3 ? 1 : 0)
+                Chat(id:String(10+index), title:title, last_message:previews[index], unread_count:index == 0 ? 3 : index == 3 ? 1 : 0, is_pinned:index == 0)
             }
             fixture.contacts = [
                 Contact(id:"7", display_name:"林晓", username:"lin_xiao"),

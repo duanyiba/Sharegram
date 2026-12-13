@@ -213,9 +213,14 @@ private struct FloatingTabs: View {
 
 struct ChatListScreen: View {
     @EnvironmentObject private var store: SessionStore
+    @Environment(\.scenePhase) private var scenePhase
     let openSettings: () -> Void
     @State private var search = ""
     @State private var unreadOnly = false
+    @State private var pendingDeletion: Chat?
+    @State private var confirmDeletion = false
+    @State private var viewIsActive = false
+    @State private var viewLifecycle = UUID()
     @FocusState private var searching: Bool
     private var unreadChats: Int { store.chats.filter { $0.unread_count > 0 }.count }
     private var visibleChats: [Chat] {
@@ -244,8 +249,19 @@ struct ChatListScreen: View {
             }
         }
         .background(ChatTheme.surface.ignoresSafeArea()).navigationTitle("聊天").navigationBarTitleDisplayMode(.large)
-        .onDisappear { search = ""; searching = false }
-        .onChange(of: store.auth?.contentIdentity) { _ in search = ""; searching = false }
+        .confirmationDialog("删除本期聊天记录？", isPresented: $confirmDeletion, titleVisibility: .visible) {
+            Button("删除可确认归属的消息", role: .destructive) {
+                if let selected = pendingDeletion { changeChat(selected, pinned: nil) }
+                pendingDeletion = nil
+            }
+            Button("取消", role: .cancel) { pendingDeletion = nil }
+        } message: {
+            Text("仅删除本期能够确认归属自己的消息，旧记录和归属不明的消息会保留。服务器尽量双向删除，不允许时仅删除我方；此操作不可撤回，不会删除好友。")
+        }
+        .onAppear { viewIsActive = true; viewLifecycle = UUID() }
+        .onDisappear { viewIsActive = false; clearActions() }
+        .onChange(of: store.auth?.contentIdentity) { _ in clearActions() }
+        .onChange(of: scenePhase) { if $0 != .active { clearActions() } }
     }
 
     private var chatList: some View {
@@ -269,20 +285,44 @@ struct ChatListScreen: View {
                 }
             }.padding(.horizontal, 16).padding(.top, 4).padding(.bottom, 7)
             Divider()
-            ScrollView {
-                LazyVStack(spacing: 0) {
-                    if store.errorMessage != nil { ErrorNotice().padding(16) }
-                    if visibleChats.isEmpty { emptyState.padding(.horizontal, 28).padding(.vertical, 64) }
-                    else {
-                        ForEach(visibleChats) { chat in
-                            Button { searching = false; store.open(chat) } label: { ChatRow(chat: chat) }
-                                .buttonStyle(ChatRowButtonStyle())
+            List {
+                if store.errorMessage != nil { ErrorNotice().padding(16).listRowInsets(EdgeInsets()).listRowSeparator(.hidden) }
+                if visibleChats.isEmpty {
+                    emptyState.padding(.horizontal, 28).padding(.vertical, 64).listRowInsets(EdgeInsets()).listRowSeparator(.hidden)
+                } else {
+                    ForEach(visibleChats) { chat in
+                        VStack(spacing: 0) {
+                            Button { searching = false; store.open(chat) } label: { ChatRow(chat: chat, changing: store.chatActionID == chat.id) }
+                                .buttonStyle(ChatRowButtonStyle()).disabled(store.chatActionID != nil)
                             Divider().padding(.leading, 82)
                         }
+                        .listRowInsets(EdgeInsets()).listRowSeparator(.hidden)
+                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                            Button { pendingDeletion = chat; confirmDeletion = true } label: {
+                                Label("删除", systemImage: "trash")
+                            }.tint(.red).disabled(store.chatActionID != nil)
+                            Button { changeChat(chat, pinned: !chat.isPinned) } label: {
+                                Label(chat.isPinned ? "取消置顶" : "置顶", systemImage: chat.isPinned ? "pin.slash" : "pin")
+                            }.tint(ChatTheme.actionFill).disabled(store.chatActionID != nil)
+                        }
                     }
-                }.frame(maxWidth: .infinity).padding(.bottom, 16)
+                }
             }
-            .refreshable { await store.refreshChats() }.dismissKeyboardOnScroll().accessibilityLabel("你的会话")
+            .listStyle(.plain).refreshable { await store.refreshChats() }.dismissKeyboardOnScroll().accessibilityLabel("你的会话")
+        }
+    }
+    private func clearActions() {
+        viewLifecycle = UUID()
+        search = ""; searching = false; pendingDeletion = nil; confirmDeletion = false
+        store.cancelChatAction()
+    }
+    private func changeChat(_ chat: Chat, pinned: Bool?) {
+        let lifecycle = viewLifecycle, identity = store.auth?.contentIdentity
+        Task {
+            guard viewIsActive, lifecycle == viewLifecycle, scenePhase == .active,
+                  identity != nil, identity == store.auth?.contentIdentity else { return }
+            if let pinned = pinned { await store.setPinned(chat, pinned: pinned) }
+            else { await store.deleteChatMessages(chat) }
         }
     }
     @ViewBuilder private var emptyState: some View {
@@ -456,9 +496,7 @@ struct ContactsScreen: View {
                     .font(.system(size: 42, weight: .light)).foregroundColor(ChatTheme.accent)
                 Text(!query.isEmpty ? "没有找到好友" : contactError != nil ? "暂时无法加载好友" : "暂无好友")
                     .font(.title3.weight(.semibold))
-                Text(!query.isEmpty ? "试试其他姓名或用户名。" : contactError != nil ? "检查网络后重新同步。" : store.auth?.licenseKind == .timed
-                     ? "添加本期新好友后，请主动发送首条消息开启私聊。原有联系人和其他账号不会显示在这里。"
-                     : "此专属账号原有的 Telegram 联系人会显示在这里，下拉可以刷新。")
+                Text(!query.isEmpty ? "试试其他姓名或用户名。" : contactError != nil ? "检查网络后重新同步。" : "可以按用户名添加好友，然后点击好友开始私聊。")
                     .font(.subheadline).foregroundColor(.secondary).multilineTextAlignment(.center)
                 if !query.isEmpty {
                     Button("显示全部好友") { search = ""; searching = false }.frame(minHeight: 44)
@@ -487,10 +525,6 @@ private struct AddContactScreen: View {
                         .submitLabel(.done).onSubmit(add).accessibilityIdentifier("contacts.add.username")
                     Text("可以输入 @ 开头的用户名。添加后，此人会成为当前 Telegram 账号的联系人；不会自动发送消息。")
                         .font(.footnote).foregroundColor(.secondary)
-                    if store.auth?.licenseKind == .timed {
-                        Text("时长卡仅能添加本期尚未存在的个人账号。添加后请主动发送首条消息开启私聊，不会导入旧消息。")
-                            .font(.footnote).foregroundColor(.secondary)
-                    }
                 } header: { Text("按用户名添加") }
                 if let error = store.contactsErrorMessage {
                     Section { Text(error).font(.footnote).foregroundColor(.red) }
@@ -555,6 +589,7 @@ private struct ContactRow: View {
 
 private struct ChatRow: View {
     let chat: Chat
+    var changing = false
     var body: some View {
         HStack(spacing: 12) {
             Avatar(title: chat.title, size: 54)
@@ -563,13 +598,15 @@ private struct ChatRow: View {
                 Text(chat.last_message.isEmpty ? "暂无文字消息" : chat.last_message)
                     .font(.subheadline).foregroundColor(.secondary).lineLimit(1)
             }.frame(maxWidth: .infinity, alignment: .leading)
-            if chat.unread_count > 0 {
+            if changing { ProgressView().accessibilityLabel("正在更新会话") }
+            else if chat.unread_count > 0 {
                 Text(chat.unread_count > 999 ? "999+" : String(chat.unread_count))
                     .font(.caption.weight(.semibold)).monospacedDigit().foregroundColor(.white)
                     .padding(.horizontal, 7).frame(minWidth: 23, minHeight: 23)
                     .background(ChatTheme.actionFill, in: Capsule())
                     .accessibilityLabel("\(chat.unread_count) 条未读消息")
             }
+            if chat.isPinned { Image(systemName: "pin.fill").font(.caption).foregroundColor(.secondary).accessibilityLabel("已置顶") }
         }
         .padding(.horizontal, 16).padding(.vertical, 10).contentShape(Rectangle())
         .accessibilityElement(children: .combine)

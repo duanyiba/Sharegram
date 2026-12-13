@@ -20,6 +20,7 @@ import SwiftUI
     @Published var addingContact = false
     @Published var renewingLicense = false
     @Published var renewalMessage: String?
+    @Published var chatActionID: String?
     @Published var installURL: URL?
     @Published var updateDescription = ""
     private var api: APIClient?
@@ -46,6 +47,7 @@ import SwiftUI
     private var renewalRequest: UUID?
     private var expiryValidationRequest: UUID?
     private var authorizationRevision = 0
+    private var chatActionRequest: UUID?
 
     var remainingLicenseSeconds: TimeInterval? {
         guard auth?.user?.account_id != nil else { return nil }
@@ -73,6 +75,7 @@ import SwiftUI
             epoch += 1
             expiryTask?.cancel(); expiryTask = nil; expiryValidationRequest = nil
             cancelLicenseRenewal()
+            cancelChatAction()
             chatSelection = UUID(); busyOperation = nil; busy = false
             pendingText = nil; pendingID = nil; pendingChatID = nil
             clearContactContent()
@@ -243,6 +246,7 @@ import SwiftUI
         if assignmentChanged {
             epoch += 1; resumeChatID = nil
             cancelLicenseRenewal(); expiryValidationRequest = nil
+            cancelChatAction()
             chatSelection = UUID(); busyOperation = nil; busy = false
             clearContactContent()
             chats = []; messages = []; chat = nil; hasMore = false
@@ -276,6 +280,7 @@ import SwiftUI
             chatSelection = UUID(); busyOperation = nil; busy = false
             clearContactContent()
             cancelLicenseRenewal()
+            cancelChatAction()
             chats = []; messages = []; chat = nil; hasMore = false
             visibleIDs = []; sentReadIDs = []
             pendingText = nil; pendingID = nil; pendingChatID = nil
@@ -347,6 +352,50 @@ import SwiftUI
             if requestEpoch == epoch && chat?.id == selectedID { errorMessage = nil }
         }
         catch { if requestEpoch == epoch && chat?.id == selectedID { present(error) } }
+    }
+    func setPinned(_ selected: Chat, pinned: Bool) async -> Bool {
+        await changeChat(selected, pinned: pinned)
+    }
+    func deleteChatMessages(_ selected: Chat) async -> Bool {
+        await changeChat(selected, pinned: nil)
+    }
+    func cancelChatAction() { chatActionRequest = nil; chatActionID = nil }
+    private func changeChat(_ selected: Chat, pinned: Bool?) async -> Bool {
+        guard foreground, phase == .ready, let identity = auth?.contentIdentity,
+              chatActionID == nil, chats.contains(where: { $0.id == selected.id }) else { return false }
+        let requestID = UUID(), requestEpoch = epoch
+        chatActionRequest = requestID; chatActionID = selected.id; errorMessage = nil
+        defer { if chatActionRequest == requestID { cancelChatAction() } }
+        do {
+            let suffix = pinned == nil ? "/delete" : "/pin"
+            let body: [String: Any] = pinned.map { ["pinned": $0] } ?? ["confirm": true]
+            let result: OKReply = try await authorized(try chatPath(selected.id) + suffix, method: "POST", body: body)
+            guard chatActionRequest == requestID, requestEpoch == epoch, foreground,
+                  auth?.contentIdentity == identity else { return false }
+            guard result.ok == true else { throw APIError(status: 0, message: "会话操作未得到确认，请刷新后重试。") }
+            // A list started before this mutation must not restore its old row state.
+            chatsRequest = nil; loadingChats = false
+            if let pinned = pinned {
+                chats = chats.map { row in
+                    row.id == selected.id ? Chat(id: row.id, title: row.title, last_message: row.last_message, unread_count: row.unread_count, is_pinned: pinned) : row
+                }.enumerated().sorted { lhs, rhs in
+                    lhs.element.isPinned == rhs.element.isPinned ? lhs.offset < rhs.offset : lhs.element.isPinned
+                }.map { $0.element }
+            } else {
+                chats = chats.map { row in
+                    row.id == selected.id ? Chat(id: row.id, title: row.title, last_message: "", unread_count: 0, is_pinned: row.is_pinned) : row
+                }
+            }
+            await refreshChats(clearError: false)
+            return chatActionRequest == requestID && requestEpoch == epoch && foreground && auth?.contentIdentity == identity
+        } catch {
+            guard chatActionRequest == requestID, requestEpoch == epoch, foreground,
+                  auth?.contentIdentity == identity, !(error is CancellationError),
+                  (error as? URLError)?.code != .cancelled else { return false }
+            errorMessage = (error as? APIError)?.status == 404
+                ? "服务器尚未支持此会话操作，请联系管理员更新服务端。" : error.localizedDescription
+            return false
+        }
     }
     func refreshContacts() async {
         guard foreground, phase == .ready, auth?.canChat == true, !loadingContacts else { return }
@@ -499,6 +548,7 @@ import SwiftUI
     private func signOutLocal() {
         epoch += 1; TokenVault.clear(); token = nil; api?.cancel(); api = nil
         authorizationRevision += 1; expiryValidationRequest = nil; cancelLicenseRenewal()
+        cancelChatAction()
         chatSelection = UUID(); busyOperation = nil; busy = false
         clearContactContent()
         expiryTask?.cancel(); expiryTask = nil

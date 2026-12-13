@@ -143,6 +143,12 @@ struct Chat: Decodable, Identifiable {
     let title: String
     let last_message: String
     let unread_count: Int
+    let is_pinned: Bool?
+    var isPinned: Bool { is_pinned == true }
+    init(id: String, title: String, last_message: String, unread_count: Int, is_pinned: Bool? = nil) {
+        self.id = id; self.title = title; self.last_message = last_message
+        self.unread_count = unread_count; self.is_pinned = is_pinned
+    }
 }
 struct Message: Decodable, Identifiable {
     let id: String
