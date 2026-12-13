@@ -157,6 +157,46 @@ struct Message: Decodable, Identifiable {
     let outgoing: Bool
     let date: Double
     let status: String?
+    let is_read: Bool?
+    let sticker: Sticker?
+    init(id: String, chat_id: String, text: String, outgoing: Bool, date: Double, status: String?,
+         is_read: Bool? = nil, sticker: Sticker? = nil) {
+        self.id = id; self.chat_id = chat_id; self.text = text; self.outgoing = outgoing
+        self.date = date; self.status = status; self.is_read = is_read; self.sticker = sticker
+    }
+}
+struct Sticker: Decodable, Identifiable {
+    let id: String
+    let emoji: String
+    let image: String?
+}
+struct StickerReply: Decodable { let stickers: [Sticker] }
+struct StickerImageReply: Decodable { let image: String? }
+struct AvatarReply: Decodable { let avatar: String? }
+struct ProfileReply: Decodable {
+    let user: Contact
+    let bio: String?
+    let avatar: String?
+}
+enum ProfileSource: Hashable {
+    case contact(String)
+    case chat(String)
+    case username(String, String)
+
+    var body: [String: Any] {
+        switch self {
+        case .contact(let id): return ["user_id": id]
+        case .chat(let id): return ["chat_id": id]
+        case .username(let name, let id): return ["username": name, "expected_user_id": id]
+        }
+    }
+    func accepts(_ user: Contact) -> Bool {
+        switch self {
+        case .contact(let id): return id == user.id
+        case .chat: return true // The server resolves the private peer from the chat.
+        case .username(let name, let id): return user.id == id && user.username?.lowercased() == name.lowercased()
+        }
+    }
 }
 struct ChatsReply: Decodable { let chats: [Chat] }
 struct Contact: Decodable, Identifiable {
@@ -178,6 +218,7 @@ struct SearchReply: Decodable {
     let chats: [Chat]
     let messages: [SearchMessage]
     let public_user: Contact?
+    let public_users: [Contact]?
     let has_more: Bool
     let next_cursor: String?
     let partial: Bool

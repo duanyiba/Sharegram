@@ -367,16 +367,13 @@ struct GlobalSearchScreen: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var query = ""
     @State private var pendingPublicUser: Contact?
+    @State private var viewedPerson: Contact?
     @State private var confirmAdd = false
     @State private var active = false
     @State private var lifecycle = UUID()
     @FocusState private var queryFocused: Bool
     private var hasResults: Bool {
-        !store.searchContacts.isEmpty || !store.searchChats.isEmpty || !store.searchMessages.isEmpty || store.searchPublicUser != nil
-    }
-    private var usernameCandidate: String? {
-        let value = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        return value.range(of: "^[A-Za-z][A-Za-z0-9_]{0,31}$", options: .regularExpression) != nil ? value : nil
+        !store.searchContacts.isEmpty || !store.searchChats.isEmpty || !store.searchMessages.isEmpty || !store.searchPublicUsers.isEmpty
     }
     var body: some View {
         VStack(spacing: 0) {
@@ -397,6 +394,14 @@ struct GlobalSearchScreen: View {
             }
             ToolbarItem(placement: .navigationBarTrailing) { Button("取消") { close() } }
         }
+        .sheet(item: $viewedPerson) { person in
+            if store.searchContacts.contains(where: { $0.id == person.id }) {
+                PersonProfileScreen(source: .contact(person.id), name: person.display_name,
+                                    openChat: { openFriend(person) })
+            } else if let username = person.username {
+                PersonProfileScreen(source: .username(username, person.id), name: person.display_name, openChat: nil)
+            }
+        }
         .confirmationDialog("添加这个 Telegram 好友？", isPresented: $confirmAdd, titleVisibility: .visible) {
             Button("确认添加好友") {
                 guard let person = pendingPublicUser else { return }
@@ -414,7 +419,7 @@ struct GlobalSearchScreen: View {
             if active && query.isEmpty && scenePhase == .active && store.phase == .ready { queryFocused = true }
         }
         .onDisappear { active = false; lifecycle = UUID(); query = ""; queryFocused = false; store.clearSearch() }
-        .onChange(of: query) { store.updateSearchQuery($0) }
+        .onChange(of: query) { viewedPerson = nil; pendingPublicUser = nil; confirmAdd = false; store.updateSearchQuery($0) }
         .onChange(of: store.auth?.contentIdentity) { _ in close() }
         .onChange(of: store.phase) { if $0 != .ready { close() } }
         .onChange(of: scenePhase) { if $0 != .active { close() } }
@@ -422,7 +427,7 @@ struct GlobalSearchScreen: View {
     private var searchField: some View {
         HStack(spacing: 9) {
             Image(systemName: "magnifyingglass").foregroundColor(.secondary)
-            TextField("好友、会话和历史消息", text: $query)
+            TextField("好友、会话、消息或公开用户名", text: $query)
                 .textInputAutocapitalization(.never).disableAutocorrection(true).focused($queryFocused)
                 .submitLabel(.search).onSubmit { queryFocused = false; perform { await store.retrySearch() } }
                 .accessibilityIdentifier("search.query")
@@ -436,13 +441,6 @@ struct GlobalSearchScreen: View {
     }
     private var results: some View {
         List {
-            if let username = usernameCandidate {
-                Section {
-                    Button { query = "@" + username; queryFocused = false } label: {
-                        Label("查找 @" + username, systemImage: "at")
-                    }.frame(minHeight: 36)
-                } footer: { Text("按公开用户名精确查找个人账号，添加前需要确认。") }
-            }
             if let error = store.searchErrorMessage {
                 Section {
                     Label(error, systemImage: "exclamationmark.circle").font(.subheadline).foregroundColor(.red)
@@ -453,27 +451,22 @@ struct GlobalSearchScreen: View {
                 Section { Label("部分来源暂时不可用，结果可能不完整。可稍后重试或缩小搜索范围。", systemImage: "info.circle").font(.footnote).foregroundColor(.secondary) }
             }
             if let notice = store.searchNotice { Section { Text(notice).font(.footnote).foregroundColor(.secondary) } }
-            if let person = store.searchPublicUser {
-                Section {
-                    HStack(spacing: 12) {
-                        Avatar(title: person.display_name, size: 44)
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(person.display_name).font(.headline)
-                            Text("@" + (person.username ?? "")).font(.subheadline).foregroundColor(.secondary)
-                        }.frame(maxWidth: .infinity, alignment: .leading)
-                        if store.searchActionID == person.id { ProgressView() }
-                        else { Button("添加") { pendingPublicUser = person; confirmAdd = true }.frame(minHeight: 44) }
-                    }.disabled(store.searchActionID != nil)
-                } header: { Text("公开用户名") }
-            }
             if !store.searchContacts.isEmpty {
                 Section {
                     ForEach(store.searchContacts) { person in
-                        Button { queryFocused = false; perform { if await store.openSearchContact(person) { dismiss() } } } label: {
-                            ContactRow(contact: person, opening: store.searchActionID == person.id)
-                        }.buttonStyle(.plain).listRowInsets(EdgeInsets()).disabled(store.searchActionID != nil)
+                        ContactRow(contact: person, opening: store.searchActionID == person.id,
+                                   showProfile: { queryFocused = false; viewedPerson = person },
+                                   openChat: { openFriend(person) })
+                            .listRowInsets(EdgeInsets()).disabled(store.searchActionID != nil)
                     }
                 } header: { Text("好友") }
+            }
+            if !store.searchPublicUsers.isEmpty {
+                Section {
+                    ForEach(store.searchPublicUsers) { person in
+                        publicRow(person)
+                    }
+                } header: { Text("公开用户") }
             }
             if !store.searchChats.isEmpty {
                 Section {
@@ -502,12 +495,12 @@ struct GlobalSearchScreen: View {
             }
             if store.loadingSearch {
                 Section { HStack { Spacer(); ProgressView("正在搜索…"); Spacer() }.padding(.vertical, 16) }
-            } else if !hasResults && store.searchErrorMessage == nil {
+            } else if !hasResults && store.searchErrorMessage == nil && !store.searchPartial {
                 Section {
                     VStack(spacing: 12) {
                         Image(systemName: "magnifyingglass").font(.system(size: 34, weight: .light)).foregroundColor(ChatTheme.accent)
                         Text(store.searchQuery.isEmpty ? "搜索好友、会话和消息" : store.searchHasMore ? "本页没有匹配" : "没有找到结果").font(.headline)
-                        Text(store.searchQuery.isEmpty ? "输入关键词搜索当前账号范围，或输入 @用户名 查找新好友。" : store.searchHasMore ? "可继续搜索，查看更多结果。" : "试试其他关键词，或输入完整的 @用户名。")
+                        Text(store.searchQuery.isEmpty ? "输入关键词搜索，也可以用完整的 @用户名 精确查找新好友。" : store.searchHasMore ? "可继续搜索，查看更多结果。" : "试试其他关键词，或输入完整的 @用户名。")
                             .font(.subheadline).foregroundColor(.secondary).multilineTextAlignment(.center)
                     }.frame(maxWidth: .infinity).padding(.vertical, 44)
                 }.listRowBackground(Color.clear)
@@ -516,6 +509,32 @@ struct GlobalSearchScreen: View {
                 Section { Button("查看更多结果") { perform { await store.loadMoreSearch() } }.frame(maxWidth: .infinity, minHeight: 44).disabled(store.loadingSearch) }
             }
         }.listStyle(.insetGrouped).dismissKeyboardOnScroll()
+    }
+    private func publicRow(_ person: Contact) -> some View {
+        HStack(spacing: 12) {
+            Button { queryFocused = false; viewedPerson = person } label: {
+                HStack(spacing: 12) {
+                    RemoteAvatar(name: person.display_name, size: 48, source: .username(person.username ?? "", person.id))
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(person.display_name).font(.headline).lineLimit(1)
+                        Text("@" + (person.username ?? "")).font(.subheadline).foregroundColor(.secondary).lineLimit(1)
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                }.contentShape(Rectangle())
+            }.buttonStyle(.plain).accessibilityHint("查看资料")
+            if store.searchActionID == person.id { ProgressView() }
+            else {
+                Button { queryFocused = false; pendingPublicUser = person; confirmAdd = true } label: {
+                    Text("添加").font(.subheadline.weight(.semibold)).fixedSize()
+                        .padding(.horizontal, 14).padding(.vertical, 7)
+                        .background(ChatTheme.accent.opacity(0.12), in: Capsule())
+                        .frame(minHeight: 44)
+                }.buttonStyle(.borderless)
+            }
+        }.disabled(store.searchActionID != nil)
+    }
+    private func openFriend(_ person: Contact) {
+        queryFocused = false
+        perform { if await store.openSearchContact(person) { dismiss() } }
     }
     private func perform(_ operation: @escaping @MainActor () async -> Void) {
         let current = lifecycle, identity = store.auth?.contentIdentity
@@ -537,7 +556,7 @@ struct GlobalSearchScreen: View {
     }
     private func close() {
         active = false; lifecycle = UUID(); query = ""; queryFocused = false
-        pendingPublicUser = nil; confirmAdd = false; store.clearSearch(); dismiss()
+        viewedPerson = nil; pendingPublicUser = nil; confirmAdd = false; store.clearSearch(); dismiss()
     }
 }
 
@@ -585,6 +604,7 @@ struct ContactsScreen: View {
     @State private var viewIsActive = false
     @State private var viewLifecycle = UUID()
     @State private var showAddContact = false
+    @State private var viewedFriend: Contact?
     @FocusState private var searching: Bool
     private var query: String { search.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var visibleContacts: [Contact] {
@@ -629,6 +649,10 @@ struct ContactsScreen: View {
             }
         }
         .sheet(isPresented: $showAddContact) { AddContactScreen().environmentObject(store) }
+        .sheet(item: $viewedFriend) { contact in
+            PersonProfileScreen(source: .contact(contact.id), name: contact.display_name,
+                                openChat: { openFriend(contact) })
+        }
         .task(id: store.auth?.contentIdentity) {
             guard store.phase == .ready, store.auth?.canChat == true else { return }
             await store.refreshContacts()
@@ -636,16 +660,27 @@ struct ContactsScreen: View {
         .onAppear { viewIsActive = true }
         .onDisappear {
             viewIsActive = false; viewLifecycle = UUID(); search = ""; searching = false
+            viewedFriend = nil
             store.cancelContactOpening()
             showAddContact = false; store.cancelContactAdding()
         }
         .onChange(of: store.auth?.contentIdentity) { _ in
             viewLifecycle = UUID(); search = ""; searching = false
+            viewedFriend = nil
             store.cancelContactOpening()
             showAddContact = false; store.cancelContactAdding()
         }
     }
 
+    private func openFriend(_ contact: Contact) {
+        guard store.openingContactID == nil, store.auth?.canChat == true else { return }
+        searching = false
+        let lifecycle = viewLifecycle
+        Task {
+            guard viewIsActive, lifecycle == viewLifecycle else { return }
+            await store.openContact(contact)
+        }
+    }
     private var contactsList: some View {
         VStack(spacing: 0) {
             HStack(spacing: 9) {
@@ -677,17 +712,10 @@ struct ContactsScreen: View {
                     if visibleContacts.isEmpty { emptyContacts.padding(.horizontal, 28).padding(.vertical, 64) }
                     else {
                         ForEach(visibleContacts) { contact in
-                            Button {
-                                guard store.openingContactID == nil, store.auth?.canChat == true else { return }
-                                searching = false
-                                let lifecycle = viewLifecycle
-                                Task {
-                                    guard viewIsActive, lifecycle == viewLifecycle else { return }
-                                    await store.openContact(contact)
-                                }
-                            } label: {
-                                ContactRow(contact: contact, opening: store.openingContactID == contact.id)
-                            }.buttonStyle(ChatRowButtonStyle()).disabled(store.openingContactID != nil)
+                            ContactRow(contact: contact, opening: store.openingContactID == contact.id,
+                                       showProfile: { searching = false; viewedFriend = contact },
+                                       openChat: { openFriend(contact) })
+                                .disabled(store.openingContactID != nil)
                             Divider().padding(.leading, 80)
                         }
                     }
@@ -708,7 +736,7 @@ struct ContactsScreen: View {
                     .font(.system(size: 42, weight: .light)).foregroundColor(ChatTheme.accent)
                 Text(!query.isEmpty ? "没有找到好友" : contactError != nil ? "暂时无法加载好友" : "暂无好友")
                     .font(.title3.weight(.semibold))
-                Text(!query.isEmpty ? "试试其他姓名或用户名。" : contactError != nil ? "检查网络后重新同步。" : "可以按用户名添加好友，然后点击好友开始私聊。")
+                Text(!query.isEmpty ? "试试其他姓名或用户名。" : contactError != nil ? "检查网络后重新同步。" : "可以按用户名添加好友，点好友查看资料，点右侧气泡发送消息。")
                     .font(.subheadline).foregroundColor(.secondary).multilineTextAlignment(.center)
                 if !query.isEmpty {
                     Button("显示全部好友") { search = ""; searching = false }.frame(minHeight: 44)
@@ -777,6 +805,8 @@ private struct AddContactScreen: View {
 private struct ContactRow: View {
     let contact: Contact
     let opening: Bool
+    let showProfile: () -> Void
+    let openChat: () -> Void
     private var username: String? {
         guard let name = contact.username?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty else { return nil }
         return name.hasPrefix("@") ? name : "@" + name
@@ -786,16 +816,24 @@ private struct ContactRow: View {
         return value.isEmpty ? username ?? "未命名联系人" : value
     }
     var body: some View {
-        HStack(spacing: 12) {
-            Avatar(title: name, size: 52)
-            VStack(alignment: .leading, spacing: 5) {
-                Text(name).font(.body.weight(.semibold)).foregroundColor(.primary).lineLimit(1)
-                Text(username ?? "Telegram 联系人").font(.subheadline).foregroundColor(.secondary).lineLimit(1)
-            }.frame(maxWidth: .infinity, alignment: .leading)
-            if opening { ProgressView().accessibilityLabel("正在打开会话") }
-            else { Image(systemName: "bubble.left").font(.body).foregroundColor(ChatTheme.accent).accessibilityHidden(true) }
-        }.padding(.horizontal, 16).padding(.vertical, 10).contentShape(Rectangle())
-            .accessibilityElement(children: .combine).accessibilityHint("打开与此好友的会话")
+        HStack(spacing: 0) {
+            Button(action: showProfile) {
+                HStack(spacing: 12) {
+                    RemoteAvatar(name: name, size: 52, source: .contact(contact.id))
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text(name).font(.body.weight(.semibold)).foregroundColor(.primary).lineLimit(1)
+                        Text(username ?? "Telegram 联系人").font(.subheadline).foregroundColor(.secondary).lineLimit(1)
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                }.padding(.leading, 16).padding(.vertical, 10).contentShape(Rectangle())
+            }.buttonStyle(ChatRowButtonStyle()).accessibilityHint("查看好友资料")
+            Button(action: openChat) {
+                Group {
+                    if opening { ProgressView() }
+                    else { Image(systemName: "bubble.left").font(.body).foregroundColor(ChatTheme.accent) }
+                }.frame(width: 48, height: 48).contentShape(Rectangle())
+            }.buttonStyle(.plain).padding(.trailing, 6)
+                .accessibilityLabel(opening ? "正在打开会话" : "给\(name)发消息")
+        }
     }
 }
 
@@ -804,7 +842,7 @@ private struct ChatRow: View {
     var changing = false
     var body: some View {
         HStack(spacing: 12) {
-            Avatar(title: chat.title, size: 54)
+            RemoteAvatar(name: chat.title, size: 54, source: .chat(chat.id))
             VStack(alignment: .leading, spacing: 5) {
                 Text(chat.title).font(.body.weight(.semibold)).foregroundColor(.primary).lineLimit(1)
                 Text(chat.last_message.isEmpty ? "暂无文字消息" : chat.last_message)
@@ -838,17 +876,25 @@ struct ChatScreen: View {
     @State private var text = ""
     @State private var composerFocused = false
     @State private var composerHeight: CGFloat = 42
+    @State private var showingProfile = false
+    @State private var showingStickers = false
+    @State private var sendingStickerID: String?
+    @State private var visibleIncoming = Set<String>()
     @State private var nearBottom = true
     @State private var didInitialScroll = false
     @State private var visibleLifecycle = UUID()
     @State private var viewIsActive = false
     @State private var firstVisibleID: String?
     private let bottomID = "message-list-bottom"
-    private var canSend: Bool { !store.busy && store.auth?.canChat == true && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && text.utf16.count <= 4096 }
+    private var canCompose: Bool {
+        !store.busy && sendingStickerID == nil && store.chat?.id == chat.id && store.auth?.canChat == true
+    }
+    private var canSend: Bool { canCompose && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && text.utf16.count <= 4096 }
+    private var isPrivateChat: Bool { (Int64(chat.id) ?? 0) > 0 }
 
     init(chat: Chat, backTitle: String = "聊天") { self.chat = chat; self.backTitle = backTitle }
 
-    var body: some View {
+    private var timeline: some View {
         GeometryReader { viewport in
             ScrollViewReader { reader in
                 ScrollView {
@@ -890,7 +936,8 @@ struct ChatScreen: View {
                               store.messages.last?.id == lastID else { return }
                         nearBottom = latestIsNearBottom
                         firstVisibleID = firstID
-                        store.replaceVisible(visible)
+                        visibleIncoming = visible
+                        store.replaceVisible(showingProfile ? [] : visible)
                     }
                 }
                 .onChange(of: store.messages.last?.id) { id in
@@ -913,35 +960,80 @@ struct ChatScreen: View {
                 }
             }
         }
+    }
+    var body: some View {
+        GeometryReader { available in
+            // Give the timeline its actual visible height. Rows behind the keyboard
+            // or sticker picker must never count as visible for read receipts.
+            VStack(spacing: 0) {
+                timeline
+                composer
+                if showingStickers {
+                    StickerPalette(sendingID: sendingStickerID, onSelect: sendSticker,
+                                   onClose: { showingStickers = false })
+                        .frame(height: min(320, max(140, available.size.height * 0.38)))
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+            }
+        }
         .background(ChatTheme.chatCanvas.ignoresSafeArea())
-        .safeAreaInset(edge: .bottom, spacing: 0) { composer }
         .navigationTitle("").navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .navigationBarLeading) {
                 Button { clearDraft(); store.back() } label: { Label(backTitle, systemImage: "chevron.left") }.accessibilityLabel("返回\(backTitle)列表")
             }
             ToolbarItem(placement: .principal) {
-                HStack(spacing: 9) {
-                    Avatar(title: chat.title, size: 32)
-                    Text(chat.title).font(.headline).lineLimit(1)
-                }.accessibilityElement(children: .combine)
+                if isPrivateChat {
+                    Button {
+                        composerFocused = false
+                        showingStickers = false
+                        store.replaceVisible([])
+                        showingProfile = true
+                    } label: { chatTitle }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("查看\(chat.title)的资料")
+                    .accessibilityIdentifier("chat.profile")
+                } else { chatTitle }
             }
             ToolbarItem(placement: .navigationBarTrailing) {
                 if store.loadingMessages { ProgressView().scaleEffect(0.8).accessibilityLabel("正在同步消息") }
             }
         }
-        .onAppear { viewIsActive = true }
-        .onDisappear { viewIsActive = false; visibleLifecycle = UUID(); clearDraft(); store.replaceVisible([]) }
-        .onChange(of: scenePhase) {
-            if $0 != .active { viewIsActive = false; visibleLifecycle = UUID(); clearDraft(); store.replaceVisible([]) }
+        .sheet(isPresented: $showingProfile, onDismiss: {
+            guard viewIsActive, scenePhase == .active, store.chat?.id == chat.id, store.auth?.canChat == true else { return }
+            store.replaceVisible(visibleIncoming)
+        }) {
+            PersonProfileScreen(source: .chat(chat.id), name: chat.title, openChat: nil)
         }
+        .onChange(of: composerFocused) { if $0 { showingStickers = false } }
+        .onAppear { viewIsActive = true }
+        .onDisappear {
+            viewIsActive = false; visibleLifecycle = UUID(); store.replaceVisible([])
+            if !showingProfile { clearDraft() }
+        }
+        .onChange(of: scenePhase) {
+            if $0 != .active {
+                viewIsActive = false; visibleLifecycle = UUID(); showingProfile = false
+                clearDraft(); store.replaceVisible([])
+            }
+        }
+    }
+    private var chatTitle: some View {
+        HStack(spacing: 8) {
+            RemoteAvatar(name: chat.title, size: 32, source: .chat(chat.id))
+            Text(chat.title).font(.headline).foregroundColor(.primary).lineLimit(1)
+            if isPrivateChat {
+                Image(systemName: "chevron.right").font(.caption2.weight(.semibold)).foregroundColor(.secondary)
+                    .accessibilityHidden(true)
+            }
+        }.frame(minHeight: 44).contentShape(Rectangle()).accessibilityElement(children: .combine)
     }
     @ViewBuilder private var messagePlaceholder: some View {
         if store.loadingMessages { ProgressView("正在载入消息…").font(.subheadline) }
         else {
             VStack(spacing: 12) {
                 Image(systemName: store.errorMessage == nil ? "bubble.left" : "wifi.exclamationmark").font(.system(size: 34, weight: .light)).foregroundColor(ChatTheme.accent)
-                Text(store.errorMessage == nil ? "还没有文字消息" : "消息暂时无法加载").font(.headline)
+                Text(store.errorMessage == nil ? "还没有消息" : "消息暂时无法加载").font(.headline)
                 if store.errorMessage == nil && store.auth?.licenseKind == .timed {
                     Text("请主动发送首条消息开启本期私聊，不会导入此前旧内容。").font(.subheadline).foregroundColor(.secondary)
                         .multilineTextAlignment(.center)
@@ -961,12 +1053,25 @@ struct ChatScreen: View {
                     ComposerTextView(text: $text, focused: $composerFocused, height: $composerHeight)
                         .frame(height: composerHeight).accessibilityIdentifier("chat.composer")
                 }.frame(maxWidth: .infinity)
+                Button {
+                    composerFocused = false
+                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) { showingStickers.toggle() }
+                } label: {
+                    Image(systemName: showingStickers ? "face.smiling.fill" : "face.smiling")
+                        .font(.system(size: 25, weight: .regular))
+                        .foregroundColor(showingStickers ? ChatTheme.accent : .secondary)
+                        .frame(width: 44, height: 44).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(store.auth?.canChat != true)
+                .accessibilityLabel(showingStickers ? "收起贴纸" : "选择贴纸")
+                .accessibilityIdentifier("chat.stickers")
                 Button(action: send) {
                     Group {
-                        if store.busy { ProgressView().tint(.white) }
+                        if store.busy && sendingStickerID == nil { ProgressView().tint(.white) }
                         else { Image(systemName: "arrow.up").font(.system(size: 19, weight: .bold)) }
                     }.foregroundColor(.white).frame(width: 44, height: 44)
-                        .background(canSend || store.busy ? ChatTheme.actionFill : Color(.tertiaryLabel), in: Circle())
+                        .background(canSend || (store.busy && sendingStickerID == nil) ? ChatTheme.actionFill : Color(.tertiaryLabel), in: Circle())
                 }.buttonStyle(.plain).disabled(!canSend).accessibilityLabel("发送消息").accessibilityIdentifier("chat.send")
             }.padding(6).modifier(GlassSurface(radius: 28))
             if text.utf16.count > 3600 {
@@ -1004,7 +1109,24 @@ struct ChatScreen: View {
         let outgoing = text
         Task { if await store.send(outgoing), text == outgoing { text = "" } }
     }
-    private func clearDraft() { text = ""; composerFocused = false }
+    private func sendSticker(_ sticker: Sticker) {
+        guard canCompose, showingStickers, viewIsActive, scenePhase == .active else { return }
+        let lifecycle = visibleLifecycle
+        sendingStickerID = sticker.id
+        Task {
+            defer { sendingStickerID = nil }
+            guard viewIsActive, lifecycle == visibleLifecycle, scenePhase == .active,
+                  store.chat?.id == chat.id else { return }
+            if await store.sendSticker(chatID: chat.id, sticker: sticker),
+               viewIsActive, lifecycle == visibleLifecycle, store.chat?.id == chat.id {
+                // Sending a sticker leaves the user's text draft intact.
+                showingStickers = false
+            }
+        }
+    }
+    private func clearDraft() {
+        text = ""; composerFocused = false; showingStickers = false; visibleIncoming = []
+    }
 }
 
 private struct MessageBubble: View {
@@ -1012,19 +1134,175 @@ private struct MessageBubble: View {
     var body: some View {
         HStack(alignment: .bottom, spacing: 0) {
             if message.outgoing { Spacer(minLength: 48) }
-            VStack(alignment: .trailing, spacing: 5) {
-                Text(message.text).font(.body).textSelection(.enabled).multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
-                HStack(spacing: 4) {
-                    Text(Date(timeIntervalSince1970: message.date).formatted(date: .omitted, time: .shortened))
-                    if message.status == "pending" { Image(systemName: "clock"); Text("发送中") }
-                    else if message.status == "failed" { Image(systemName: "exclamationmark.circle"); Text("发送失败") }
-                }.font(.caption2).foregroundColor(message.status == "failed" ? .red : .secondary)
+            if let sticker = message.sticker {
+                VStack(alignment: message.outgoing ? .trailing : .leading, spacing: 4) {
+                    StickerArtwork(sticker: sticker, sending: false, onSelect: nil)
+                        .id(sticker.id).frame(width: 148, height: 148)
+                    metadata.padding(.horizontal, 9).padding(.vertical, 4)
+                        .background(ChatTheme.surface.opacity(0.9), in: Capsule())
+                }
+            } else {
+                VStack(alignment: .trailing, spacing: 5) {
+                    Text(message.text).font(.body).textSelection(.enabled).multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
+                    metadata
+                }
+                .padding(.horizontal, 12).padding(.vertical, 9)
+                .background(message.outgoing ? ChatTheme.outgoing : ChatTheme.surface, in: RoundedRectangle(cornerRadius: 17, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 17).stroke(Color.primary.opacity(0.025), lineWidth: 0.5))
+                .accessibilityElement(children: .combine)
             }
-            .padding(.horizontal, 12).padding(.vertical, 9)
-            .background(message.outgoing ? ChatTheme.outgoing : ChatTheme.surface, in: RoundedRectangle(cornerRadius: 17, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 17).stroke(Color.primary.opacity(0.025), lineWidth: 0.5))
             if !message.outgoing { Spacer(minLength: 48) }
-        }.accessibilityElement(children: .combine)
+        }
+    }
+    private var metadata: some View {
+        HStack(spacing: 4) {
+            Text(Date(timeIntervalSince1970: message.date).formatted(date: .omitted, time: .shortened))
+            if message.outgoing {
+                if message.status == "pending" {
+                    Image(systemName: "clock").accessibilityHidden(true)
+                    Text("发送中")
+                } else if message.status == "failed" {
+                    Image(systemName: "exclamationmark.circle").accessibilityHidden(true)
+                    Text("发送失败")
+                } else if let read = message.is_read {
+                    HStack(spacing: 3) {
+                        HStack(spacing: -6) {
+                            Image(systemName: "checkmark")
+                            if read { Image(systemName: "checkmark") }
+                        }.font(.caption2.bold()).accessibilityHidden(true)
+                        Text(read ? "已读" : "未读")
+                    }.foregroundColor(read ? ChatTheme.accent : .secondary)
+                } else if message.status == "sent" {
+                    // An absent Telegram cursor does not imply an unread message.
+                    Text("已发送")
+                }
+            }
+        }
+        .font(.caption2).foregroundColor(message.status == "failed" ? .red : .secondary)
+        .accessibilityElement(children: .combine)
+    }
+}
+
+private struct StickerPalette: View {
+    @EnvironmentObject private var store: SessionStore
+    let sendingID: String?
+    let onSelect: (Sticker) -> Void
+    let onClose: () -> Void
+    @State private var stickers: [Sticker] = []
+    @State private var loading = true
+    @State private var failed = false
+    @State private var attempt = 0
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("贴纸").font(.headline)
+                Spacer()
+                Button(action: onClose) {
+                    Image(systemName: "xmark.circle.fill").font(.title3).foregroundColor(.secondary)
+                        .frame(width: 44, height: 44)
+                }.accessibilityLabel("收起贴纸")
+            }.padding(.leading, 20).padding(.trailing, 8)
+            if loading {
+                ProgressView("正在加载贴纸…").font(.footnote).frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if stickers.isEmpty {
+                VStack(spacing: 4) {
+                    Text(failed ? "贴纸暂时无法加载" : "暂无可用贴纸").font(.subheadline).foregroundColor(.secondary)
+                    Button { attempt += 1 } label: { Label("重新加载", systemImage: "arrow.clockwise").frame(minHeight: 44) }
+                }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 70, maximum: 100), spacing: 10)], spacing: 10) {
+                        ForEach(stickers) { sticker in
+                            StickerArtwork(sticker: sticker, sending: sendingID == sticker.id) {
+                                onSelect(sticker)
+                            }
+                            .disabled(sendingID != nil || store.busy || store.auth?.canChat != true)
+                        }
+                    }.padding(.horizontal, 14).padding(.bottom, 14)
+                }
+            }
+        }
+        .background(ChatTheme.surface, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .padding(.horizontal, 8)
+        .task(id: attempt) {
+            guard stickers.isEmpty else { return }
+            loading = true; failed = false
+            defer { if !Task.isCancelled { loading = false } }
+            do {
+                let result = try await store.loadStickers()
+                guard !Task.isCancelled else { return }
+                stickers = result
+            } catch {
+                guard !Task.isCancelled else { return }
+                failed = true
+            }
+        }
+    }
+}
+
+private struct StickerArtwork: View {
+    @EnvironmentObject private var store: SessionStore
+    let sticker: Sticker
+    let sending: Bool
+    let onSelect: (() -> Void)?
+    @State private var bitmap: UIImage?
+    @State private var loading = true
+    @State private var attempt = 0
+
+    var body: some View {
+        Color.clear.aspectRatio(1, contentMode: .fit)
+            .overlay {
+                if sending || loading {
+                    ProgressView().accessibilityLabel(sending ? "正在发送贴纸" : "正在加载贴纸")
+                } else if let bitmap = bitmap {
+                    if let onSelect = onSelect {
+                        Button(action: onSelect) {
+                            Image(uiImage: bitmap).resizable().scaledToFit().padding(3).contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("发送贴纸 \(sticker.emoji)")
+                    } else {
+                        Image(uiImage: bitmap).resizable().scaledToFit().accessibilityLabel("贴纸 \(sticker.emoji)")
+                    }
+                } else {
+                    // Do not send an image whose preview is unavailable.
+                    Button { attempt += 1 } label: {
+                        VStack(spacing: 5) {
+                            if onSelect == nil && !sticker.emoji.isEmpty {
+                                Text(sticker.emoji).font(.largeTitle)
+                            } else {
+                                Image(systemName: "arrow.clockwise").font(.title3)
+                            }
+                            Text("轻点重试").font(.caption2)
+                        }
+                        .foregroundColor(.secondary)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(ChatTheme.canvas, in: RoundedRectangle(cornerRadius: 14))
+                    }
+                    .buttonStyle(.plain).accessibilityLabel("贴纸 \(sticker.emoji) 加载失败，轻点重试")
+                }
+            }
+            .task(id: attempt) {
+                guard bitmap == nil else { return }
+                loading = true
+                defer { if !Task.isCancelled { loading = false } }
+                if attempt == 0, let encoded = sticker.image, let bytes = Data(base64Encoded: encoded),
+                   let image = decode(bytes) {
+                    bitmap = image
+                    return
+                }
+                guard !Task.isCancelled, let data = try? await store.stickerImage(sticker.id),
+                      !Task.isCancelled else { return }
+                bitmap = decode(data)
+            }
+    }
+
+    private func decode(_ data: Data) -> UIImage? {
+        guard data.count <= 1_048_576, let image = UIImage(data: data),
+              image.size.width > 0, image.size.height > 0,
+              image.size.width <= 1024, image.size.height <= 1024 else { return nil }
+        return image
     }
 }
 
@@ -1074,6 +1352,8 @@ private struct ComposerTextView: UIViewRepresentable {
 }
 
 struct AccountScreen: View {
+    @State private var activationFailure: String?
+    @State private var activationAttempt = UUID()
     @EnvironmentObject private var store: SessionStore
     @Environment(\.openURL) private var openURL
     @Environment(\.scenePhase) private var scenePhase
@@ -1150,7 +1430,7 @@ struct AccountScreen: View {
                         }.frame(maxWidth: .infinity, minHeight: 40)
                     }.disabled(key.isEmpty || store.busy).accessibilityIdentifier("settings.activate")
                 } header: { Text("绑定卡密") }
-                  footer: { Text("绑定成功后开始计时；暂无可用账号时，卡密不会被消耗。时长卡到期会退出并清除本机数据；服务器尽量删除双方本期私聊消息，双向删除不允许时仅删我方，并从我方账号移除本期新增好友。") }
+                  footer: { Text("绑定成功后开始计时。时长卡到期会退出并清除本机数据。服务器尽量删除双方的本期私聊消息，无法双向删除时仅删除我方记录，并从我方账号移除本期新增好友。") }
             } else if store.auth?.canChat != true {
                 Section {
                     Label(store.auth?.waitingTitle ?? "正在确认账号状态", systemImage: "hourglass").font(.headline)
@@ -1160,7 +1440,7 @@ struct AccountScreen: View {
                 } header: { Text("服务状态") }
             }
             Section {
-                settingsValue("当前版本", symbol: "app.badge", value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.4.2")
+                settingsValue("当前版本", symbol: "app.badge", value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.4.3")
                 Button {
                     checkingUpdate = true
                     Task { await store.checkUpdate(); checkingUpdate = false }
@@ -1191,6 +1471,9 @@ struct AccountScreen: View {
             }
         }
         .listStyle(.insetGrouped).dismissKeyboardOnScroll().navigationTitle("设置").navigationBarTitleDisplayMode(.large)
+        .alert("激活失败", isPresented: Binding(get: { activationFailure != nil }, set: { if !$0 { activationFailure = nil } })) {
+            Button("知道了", role: .cancel) { activationFailure = nil }
+        } message: { Text(activationFailure ?? "") }
         .alert("打开签名安装页面？", isPresented: $confirmInstall) {
             Button("取消", role: .cancel) { pendingInstallURL = nil }
             Button("继续") {
@@ -1210,7 +1493,15 @@ struct AccountScreen: View {
     private func activate() {
         guard store.auth?.canActivate == true, !key.isEmpty, !store.busy else { return }
         let submittedKey = key; key = ""; keyFocused = false
-        Task { await store.activate(submittedKey) }
+        let attempt = UUID()
+        activationAttempt = attempt; activationFailure = nil
+        Task {
+            guard attempt == activationAttempt else { return }
+            let failure = await store.activate(submittedKey)
+            if attempt == activationAttempt && scenePhase == .active && store.auth?.canActivate == true {
+                activationFailure = failure
+            }
+        }
     }
     private func renew() {
         guard store.auth?.canRenewTimedLicense == true, !renewalKey.isEmpty, !store.busy, !store.renewingLicense else { return }
@@ -1223,6 +1514,7 @@ struct AccountScreen: View {
         return total >= 86_400 ? "\(total / 86_400) 天 " + time : time
     }
     private func clearPrivateInput() {
+        activationAttempt = UUID(); activationFailure = nil
         key = ""; keyFocused = false; renewalKey = ""; renewalFocused = false
         store.cancelLicenseRenewal()
         confirmInstall = false; pendingInstallURL = nil; confirmLogout = false
@@ -1259,6 +1551,127 @@ private enum ChatTheme {
     static let outgoing = Color(uiColor: UIColor { trait in
         trait.userInterfaceStyle == .dark ? UIColor(red: 0.08, green: 0.23, blue: 0.38, alpha: 1) : UIColor(red: 0.82, green: 0.91, blue: 1, alpha: 1)
     })
+}
+
+private struct RemoteAvatar: View {
+    @EnvironmentObject private var store: SessionStore
+    let name: String
+    let size: CGFloat
+    let source: ProfileSource
+    @State private var photo: UIImage?
+
+    var body: some View {
+        Group {
+            if let photo = photo {
+                Image(uiImage: photo).resizable().scaledToFill()
+                    .frame(width: size, height: size).clipShape(Circle()).accessibilityHidden(true)
+            } else {
+                Avatar(title: name, size: size)
+            }
+        }
+        .task(id: source) {
+            photo = nil
+            guard let identity = store.auth?.contentIdentity,
+                  let data = try? await store.avatar(source), !Task.isCancelled,
+                  identity == store.auth?.contentIdentity else { return }
+            photo = UIImage(data: data)
+        }
+        .onChange(of: store.auth?.contentIdentity) { _ in photo = nil }
+    }
+}
+
+private struct PersonProfileScreen: View {
+    @EnvironmentObject private var store: SessionStore
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
+    let source: ProfileSource
+    let name: String
+    let openChat: (() -> Void)?
+    @State private var profile: ProfileReply?
+    @State private var photo: UIImage?
+    @State private var error: String?
+    @State private var attempt = UUID()
+    @State private var confirmAdd = false
+    private var title: String { profile?.user.display_name ?? name }
+
+    var body: some View {
+        AppNavigation {
+            ScrollView {
+                VStack(spacing: 20) {
+                    VStack(spacing: 12) {
+                        if let photo = photo {
+                            Image(uiImage: photo).resizable().scaledToFill()
+                                .frame(width: 112, height: 112).clipShape(Circle()).accessibilityLabel("头像")
+                        } else { Avatar(title: title, size: 112) }
+                        Text(title).font(.title2.bold()).multilineTextAlignment(.center).textSelection(.enabled)
+                        if let name = profile?.user.username, !name.isEmpty {
+                            Text("@" + name).font(.body).foregroundColor(ChatTheme.accent).textSelection(.enabled)
+                        }
+                    }.padding(.top, 20)
+                    if let bio = profile?.bio, !bio.isEmpty {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("个人简介").font(.footnote.weight(.medium)).foregroundColor(.secondary)
+                            Text(bio).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                        }.frame(maxWidth: .infinity, alignment: .leading).padding(18)
+                            .background(ChatTheme.surface, in: RoundedRectangle(cornerRadius: 20))
+                    }
+                    if let error = error {
+                        Text(error).font(.subheadline).foregroundColor(.secondary).multilineTextAlignment(.center)
+                        Button("重新加载") { attempt = UUID() }.frame(minHeight: 44)
+                    } else if profile == nil {
+                        ProgressView("正在加载资料…")
+                    }
+                    actions
+                }.frame(maxWidth: 460).padding(24).frame(maxWidth: .infinity)
+            }.background(ChatTheme.canvas.ignoresSafeArea())
+                .navigationTitle("个人资料").navigationBarTitleDisplayMode(.inline)
+                .toolbar { ToolbarItem(placement: .navigationBarTrailing) { Button("完成") { dismiss() } } }
+        }.tint(ChatTheme.accent)
+        .task(id: attempt) { await load() }
+        .onChange(of: scenePhase) { if $0 != .active { close() } }
+        .onChange(of: store.auth?.contentIdentity) { _ in close() }
+        .onChange(of: store.phase) { if $0 != .ready { close() } }
+    }
+    @ViewBuilder private var actions: some View {
+        if let openChat = openChat {
+            Button { dismiss(); openChat() } label: { Label("发消息", systemImage: "bubble.left.fill") }
+                .buttonStyle(ChatPrimaryButtonStyle())
+        } else if case .username = source, let person = profile?.user {
+            Button { confirmAdd = true } label: { Label("添加好友", systemImage: "person.badge.plus") }
+                .buttonStyle(ChatPrimaryButtonStyle()).disabled(store.searchActionID != nil)
+                .confirmationDialog("添加 @\(person.username ?? "") 为好友？", isPresented: $confirmAdd, titleVisibility: .visible) {
+                    Button("确认添加好友") {
+                        Task {
+                            if await store.addSearchPublicContact(person) { dismiss() }
+                        }
+                    }
+                    Button("取消", role: .cancel) { }
+                }
+            if let message = store.searchErrorMessage {
+                Text(message).font(.footnote).foregroundColor(.red)
+            }
+        } else if case .chat = source {
+            Button { dismiss() } label: { Label("返回聊天", systemImage: "bubble.left.fill") }
+                .buttonStyle(ChatPrimaryButtonStyle())
+        }
+    }
+    private func load() async {
+        guard let identity = store.auth?.contentIdentity else { return }
+        error = nil
+        do {
+            let result = try await store.profile(source)
+            guard !Task.isCancelled, identity == store.auth?.contentIdentity else { return }
+            profile = result
+            photo = result.avatar.flatMap { Data(base64Encoded: $0) }.flatMap { UIImage(data: $0) }
+        } catch {
+            guard !Task.isCancelled, identity == store.auth?.contentIdentity else { return }
+            self.error = error.localizedDescription
+        }
+    }
+    private func close() {
+        profile = nil; photo = nil; confirmAdd = false; error = nil
+        dismiss()
+    }
 }
 
 private struct Avatar: View {

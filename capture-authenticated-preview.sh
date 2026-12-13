@@ -21,10 +21,34 @@ assert '@main @MainActor struct BridgeChatApp' in prefix
 marker = '@State private var tab: MainTab = .chats'
 assert views.count(marker) == 1
 views = views.replace(marker, '@State private var tab: MainTab = ProcessInfo.processInfo.environment["BRIDGECHAT_FIXTURE_SCREEN", default: ""].contains("settings") ? .settings : ProcessInfo.processInfo.environment["BRIDGECHAT_FIXTURE_SCREEN", default: ""].contains("contacts") ? .contacts : .chats')
+# Override only the fixture target. The shipping app has no fixture hooks.
+views = views.replace('@State private var showingStickers = false', '@State private var showingStickers = ProcessInfo.processInfo.environment["BRIDGECHAT_FIXTURE_SCREEN"] == "chat-stickers"')
+views = views.replace('let result = try await store.loadStickers()', 'let result = try FixtureApp.samples()')
+views = views.replace('let result = try await store.profile(source)', 'let result = try FixtureApp.person()')
+views = views.replace('let data = try? await store.avatar(source)', 'let data = FixtureApp.photo(source)')
+views = views.replace('@State private var activationFailure: String?', '@State private var activationFailure: String? = ProcessInfo.processInfo.environment["BRIDGECHAT_FIXTURE_SCREEN"] == "settings-unbound-failed" ? "暂无可用的已授权账号，卡密未消耗。请稍后重试或联系管理员。" : nil')
 host = r'''import SwiftUI
 import UIKit
 @main @MainActor struct FixtureApp: App {
     @StateObject private var store: SessionStore
+    static func picture(_ text: String) -> Data {
+        UIGraphicsImageRenderer(size: CGSize(width: 96, height: 96)).pngData { _ in
+            (text as NSString).draw(at: CGPoint(x: 5, y: 2), withAttributes: [.font: UIFont.systemFont(ofSize: 76)])
+        }
+    }
+    static func photo(_ source: ProfileSource) -> Data? {
+        if case .username = source { return picture("🌅") }
+        return nil
+    }
+    static func person() throws -> ProfileReply {
+        ProfileReply(user: Contact(id:"7", display_name:"林晓", username:"lin_xiao"),
+                     bio:"喜欢看展、旅行和摄影。", avatar:picture("🌅").base64EncodedString())
+    }
+    static func samples() throws -> [Sticker] {
+        ["🐳","🦊","🐱","🐼","🪼","🦁","🦄","🐸","🐙","🐯","🐣","🐨"].enumerated().map { index, symbol in
+            Sticker(id:String(index), emoji:symbol, image:picture(symbol).base64EncodedString())
+        }
+    }
     init() {
         let fixture = SessionStore()
         let screen = ProcessInfo.processInfo.environment["BRIDGECHAT_FIXTURE_SCREEN", default: "chats-light"]
@@ -56,9 +80,9 @@ import UIKit
             fixture.chat = fixture.chats[0]
             fixture.messages = [
                 Message(id:"1",chat_id:"10",text:"这次把会话列表和聊天页面都重新整理了。",outgoing:false,date:now-600,status:nil),
-                Message(id:"2",chat_id:"10",text:"看到了，导航更轻，消息也更好读。",outgoing:true,date:now-550,status:"sent"),
+                Message(id:"2",chat_id:"10",text:"看到了，导航更轻，消息也更好读。",outgoing:true,date:now-550,status:"sent",is_read:true),
                 Message(id:"3",chat_id:"10",text:"卡密绑定放在设置里，绑定后能直接看到到期时间。",outgoing:false,date:now-400,status:nil),
-                Message(id:"4",chat_id:"10",text:"好的，我再试试多行输入和历史消息。",outgoing:true,date:now-300,status:"sent")
+                Message(id:"4",chat_id:"10",text:"好的，我再试试多行输入和历史消息。",outgoing:true,date:now-300,status:"sent",is_read:false)
             ]
         }
         if screen.hasPrefix("search-") {
@@ -72,8 +96,9 @@ import UIKit
                 fixture.searchMessages = [hit]
                 fixture.searchHasMore = true
                 if screen == "search-dark" {
-                    fixture.searchPublicUser = Contact(id:"12",display_name:"新朋友",username:"new_friend")
-                    fixture.searchPartial = true
+                    fixture.searchQuery = "new_friend"
+                    fixture.searchPublicUsers = [Contact(id:"12",display_name:"新朋友",username:"new_friend")]
+                    fixture.searchMessages = []; fixture.searchContacts = []; fixture.searchChats = []; fixture.searchHasMore = false
                 }
                 if screen == "search-context" {
                     fixture.selectedSearchMessage = hit
@@ -91,6 +116,8 @@ import UIKit
             Group {
                 if ProcessInfo.processInfo.environment["BRIDGECHAT_FIXTURE_SCREEN", default: ""].hasPrefix("search-") {
                     AppNavigation { GlobalSearchScreen() }
+                } else if ProcessInfo.processInfo.environment["BRIDGECHAT_FIXTURE_SCREEN"] == "profile" {
+                    PersonProfileScreen(source: .contact("7"), name: "林晓", openChat: {})
                 } else { RootScreen() }
             }.environmentObject(store).tint(ChatTheme.accent)
         }
@@ -119,7 +146,7 @@ xcrun simctl boot "$device"
 xcrun simctl bootstatus "$device" -b
 xcrun simctl status_bar "$device" override --time '9:41' --dataNetwork wifi --wifiMode active --wifiBars 3 --batteryState charged --batteryLevel 100
 xcrun simctl install "$device" "$build_root/FixtureData/Build/Products/Debug-iphonesimulator/BridgeChat.app"
-for screen in chats-light chats-dark chats-unbound settings-unbound settings-bound chat-light chat-dark contacts-light contacts-dark contacts-unbound chats-timed contacts-timed settings-timed settings-reserved search-light search-dark search-empty search-context; do
+for screen in chats-light chats-dark chats-unbound settings-unbound settings-bound chat-light chat-dark contacts-light contacts-dark contacts-unbound chats-timed contacts-timed settings-timed settings-reserved search-light search-dark search-empty search-context profile chat-stickers settings-unbound-failed; do
   appearance=light
   [[ "$screen" != *dark ]] || appearance=dark
   xcrun simctl ui "$device" appearance "$appearance"
@@ -135,7 +162,7 @@ source, build, artifacts = map(Path, sys.argv[1:])
 digest = hashlib.sha256((source/'BridgeChat/BridgeChatApp.swift').read_text('utf-8').encode()).hexdigest()
 assert digest == (build/'fixture-production-ui.sha256').read_text('ascii')
 files = sorted(artifacts.glob('ios-fixture-*.png'))
-assert len(files) == 18 and all(p.stat().st_size > 10000 for p in files)
+assert len(files) == 21 and all(p.stat().st_size > 10000 for p in files)
 report = {'ok':True, 'production_source_unchanged':True, 'production_ui_sha256':digest,
           'screenshot_display':1,
           'scope':'Separate simulator-only fixture host. Real UI views, synthetic visual data. Not real account authorization; fixture host is excluded from the delivered IPA.',

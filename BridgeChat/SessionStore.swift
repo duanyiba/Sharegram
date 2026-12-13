@@ -25,7 +25,8 @@ import SwiftUI
     @Published var searchContacts: [Contact] = []
     @Published var searchChats: [Chat] = []
     @Published var searchMessages: [SearchMessage] = []
-    @Published var searchPublicUser: Contact?
+    @Published var searchPublicUsers: [Contact] = []
+    var searchPublicUser: Contact? { searchPublicUsers.first }
     @Published var loadingSearch = false
     @Published var searchErrorMessage: String?
     @Published var searchNotice: String?
@@ -49,6 +50,10 @@ import SwiftUI
     private var pendingText: String?
     private var pendingID: String?
     private var pendingChatID: String?
+    private var pendingIsSticker = false
+    private var avatars: [ProfileSource: (data: Data?, deadline: TimeInterval)] = [:]
+    private var stickerImages: [String: Data] = [:]
+    private var activeImages = 0
     private var visibleIDs = Set<String>()
     private var sentReadIDs = Set<String>()
     private var resumeChatID: String?
@@ -120,7 +125,9 @@ import SwiftUI
                 }
                 if self.token != nil {
                     do {
+                        let revision = self.authorizationRevision
                         let reply: AuthReply = try await self.authorized("v1/auth")
+                        guard revision == self.authorizationRevision else { continue }
                         self.applyAuth(reply)
                         if self.phase == .ready {
                             if self.chat != nil { try await self.refreshMessages() }
@@ -161,15 +168,25 @@ import SwiftUI
         } catch { if requestEpoch == epoch { present(error) } }
     }
 
-    func activate(_ key: String) async {
-        guard !busy, auth?.canActivate == true else { return }
-        let operation = startBusy(); defer { finishBusy(operation) }
+    @discardableResult func activate(_ key: String) async -> String? {
+        guard foreground, !busy, auth?.canActivate == true else { return nil }
+        let operation = startBusy(); errorMessage = nil
+        defer { finishBusy(operation) }
         let requestEpoch = epoch
         do {
             let reply: AuthReply = try await authorized("v1/licenses/activate", method: "POST", body: ["key": key.trimmingCharacters(in: .whitespacesAndNewlines)])
             applyAuth(reply); errorMessage = nil
             if phase == .ready { await refreshChats() }
-        } catch { if requestEpoch == epoch { present(error) } }
+            return nil
+        } catch {
+            guard requestEpoch == epoch, foreground, auth?.canActivate == true,
+                  !(error is CancellationError), (error as? URLError)?.code != .cancelled else { return nil }
+            if (error as? APIError)?.code == "NO_ACCOUNT_AVAILABLE" {
+                return "暂无可用的已授权账号，卡密未消耗。请稍后重试或联系管理员。"
+            }
+            if error is URLError { return "暂时无法确认激活结果，请检查网络并刷新账号状态。" }
+            return error.localizedDescription
+        }
     }
 
     func refreshStatus() async {
@@ -298,8 +315,8 @@ import SwiftUI
         } else { deadline = nil; expiryTask?.cancel(); expiryTask = nil }
         let nextPhase: Phase = reply.canChat ? .ready : .waiting
         if nextPhase != .ready {
-            if phase == .ready { epoch += 1 }
-            chatSelection = UUID(); busyOperation = nil; busy = false
+            if phase == .ready { epoch += 1; busyOperation = nil; busy = false }
+            chatSelection = UUID()
             clearContactContent()
             cancelLicenseRenewal()
             cancelChatAction()
@@ -321,6 +338,7 @@ import SwiftUI
         let chatRequest = path == "v1/chats" || path.hasPrefix("v1/chats/")
             || path == "v1/contacts" || path.hasPrefix("v1/contacts/")
             || path == "v1/search" || path.hasPrefix("v1/search/")
+            || path == "v1/profile" || path == "v1/avatar" || path == "v1/stickers" || path == "v1/stickers/image"
         if chatRequest && (phase != .ready || auth?.canChat != true) { throw CancellationError() }
         let requestEpoch = epoch, revision = authorizationRevision
         do {
@@ -443,7 +461,7 @@ import SwiftUI
               !searchQuery.isEmpty, searchQuery.count <= 100 else { return }
         searchTask?.cancel(); searchTask = nil
         searchGeneration = UUID(); searchRequest = nil
-        searchContacts = []; searchChats = []; searchMessages = []; searchPublicUser = nil
+        searchContacts = []; searchChats = []; searchMessages = []; searchPublicUsers = []
         searchCursor = nil; searchHasMore = false; searchPartial = false; searchNotice = nil
         clearSearchContext(); searchActionRequest = nil; searchActionID = nil
         await fetchSearch(nextPage: false)
@@ -470,16 +488,20 @@ import SwiftUI
                   result.messages.allSatisfy({ $0.chat.id == $0.message.chat_id && validMessageID($0.message.id) && (try? chatPath($0.chat.id)) != nil }) else {
                 throw APIError(status: 0, message: "搜索结果无法确认，请刷新后重试。")
             }
-            if let person = result.public_user {
-                guard query.hasPrefix("@"), validContactID(person.id),
-                      person.username?.lowercased() == String(query.dropFirst()).lowercased() else {
+            let publicMatches = (result.public_user.map { [$0] } ?? []) + (result.public_users ?? [])
+            for person in publicMatches {
+                guard validContactID(person.id), let username = person.username,
+                      username.range(of: "^[A-Za-z][A-Za-z0-9_]{0,31}$", options: .regularExpression) != nil,
+                      !query.hasPrefix("@") || username.lowercased() == String(query.dropFirst()).lowercased() else {
                     throw APIError(status: 0, message: "公开用户名结果无法确认，请重新查找。")
                 }
             }
             searchContacts = uniqueSearchItems((nextPage ? searchContacts : []) + result.contacts)
             searchChats = uniqueSearchItems((nextPage ? searchChats : []) + result.chats)
             searchMessages = uniqueSearchItems((nextPage ? searchMessages : []) + result.messages)
-            if !nextPage { searchPublicUser = result.public_user }
+            let friendIDs = Set(searchContacts.map(\.id))
+            searchPublicUsers = uniqueSearchItems((nextPage ? searchPublicUsers : []) + publicMatches)
+                .filter { !friendIDs.contains($0.id) }
             let next = result.next_cursor.flatMap { $0.isEmpty ? nil : $0 }
             let validNext = result.has_more && next != nil && next != cursor
             searchCursor = validNext ? next : nil; searchHasMore = validNext
@@ -504,7 +526,7 @@ import SwiftUI
     func clearSearch() {
         searchTask?.cancel(); searchTask = nil
         searchGeneration = UUID(); searchRequest = nil; searchCursor = nil
-        searchQuery = ""; searchContacts = []; searchChats = []; searchMessages = []; searchPublicUser = nil
+        searchQuery = ""; searchContacts = []; searchChats = []; searchMessages = []; searchPublicUsers = []
         loadingSearch = false; searchHasMore = false; searchPartial = false; searchErrorMessage = nil; searchNotice = nil
         searchActionRequest = nil; searchActionID = nil
         clearSearchContext()
@@ -539,8 +561,8 @@ import SwiftUI
     }
     func addSearchPublicContact(_ selected: Contact) async -> Bool {
         guard foreground, phase == .ready, let identity = auth?.contentIdentity, !isExpired(),
-              searchActionID == nil, searchPublicUser?.id == selected.id, let username = selected.username,
-              searchQuery.lowercased() == "@" + username.lowercased(), validContactID(selected.id) else { return false }
+              searchActionID == nil, let username = selected.username, validContactID(selected.id),
+              searchPublicUsers.contains(where: { $0.id == selected.id && $0.username == username }) else { return false }
         let generation = searchGeneration, requestEpoch = epoch, requestID = UUID()
         searchActionRequest = requestID; searchActionID = selected.id; searchErrorMessage = nil; searchNotice = nil
         defer { if searchActionRequest == requestID { searchActionRequest = nil; searchActionID = nil } }
@@ -551,7 +573,8 @@ import SwiftUI
             guard result.contact.id == selected.id else { throw APIError(status: 0, message: "用户名对应的账号已变化，请重新查找并确认。") }
             contactsRequest = nil; loadingContacts = false
             contacts = uniqueSearchItems(contacts + [result.contact])
-            searchContacts = uniqueSearchItems(searchContacts + [result.contact]); searchPublicUser = nil
+            searchContacts = uniqueSearchItems(searchContacts + [result.contact])
+            searchPublicUsers.removeAll { $0.id == selected.id }
             searchNotice = "已添加好友，尚未发送消息。"
             return true
         } catch {
@@ -656,6 +679,7 @@ import SwiftUI
     }
     private func clearContactContent() {
         clearSearch()
+        avatars.removeAll(); stickerImages.removeAll()
         contacts = []; loadingContacts = false; contactsRequest = nil; contactsErrorMessage = nil
         cancelContactOpening()
         cancelContactAdding()
@@ -698,23 +722,98 @@ import SwiftUI
         if visible { visibleIDs.insert(id) } else { visibleIDs.remove(id) }
     }
     func replaceVisible(_ ids: Set<String>) { visibleIDs = ids }
+    func profile(_ source: ProfileSource) async throws -> ProfileReply {
+        let result: ProfileReply = try await authorized("v1/profile", method: "POST", body: source.body)
+        try Task.checkCancellation()
+        guard source.accepts(result.user), validContactID(result.user.id) else {
+            throw APIError(status: 0, message: "用户身份已变化，请刷新后重新查看。")
+        }
+        if let data = mediaData(result.avatar) { rememberAvatar(source, data) }
+        return result
+    }
+    private func mediaData(_ encoded: String?) -> Data? {
+        guard let encoded = encoded, !encoded.isEmpty, encoded.utf8.count <= 1_400_000,
+              let data = Data(base64Encoded: encoded), !data.isEmpty else { return nil }
+        return data
+    }
+    // Bound the number of concurrent downloads so a long list cannot starve chat requests.
+    private func beginImage() async throws {
+        let generation = epoch
+        while activeImages >= 2 {
+            try await Task.sleep(nanoseconds: 70_000_000)
+        }
+        try Task.checkCancellation()
+        guard generation == epoch, foreground, phase == .ready, !isExpired() else { throw CancellationError() }
+        activeImages += 1
+    }
+    private func rememberAvatar(_ source: ProfileSource, _ data: Data?) {
+        if avatars.count >= 64 || avatars.values.reduce(0, { $0 + ($1.data?.count ?? 0) }) > 6_000_000 {
+            avatars.removeAll()
+        }
+        avatars[source] = (data, ProcessInfo.processInfo.systemUptime + (data == nil ? 30 : 180))
+    }
+    func avatar(_ source: ProfileSource) async throws -> Data? {
+        try await beginImage()
+        defer { activeImages -= 1 }
+        if let item = avatars[source], item.deadline > ProcessInfo.processInfo.systemUptime { return item.data }
+        let reply: AvatarReply = try await authorized("v1/avatar", method: "POST", body: source.body)
+        try Task.checkCancellation()
+        let data = mediaData(reply.avatar)
+        rememberAvatar(source, data)
+        return data
+    }
+    func loadStickers() async throws -> [Sticker] {
+        let result: StickerReply = try await authorized("v1/stickers", method: "POST", body: [:])
+        try Task.checkCancellation()
+        return uniqueSearchItems(result.stickers.filter { validSticker($0.id) })
+    }
+    private func validSticker(_ id: String) -> Bool {
+        id.range(of: "^[A-Za-z0-9_-]{32}$", options: .regularExpression) != nil
+    }
+    func stickerImage(_ id: String) async throws -> Data? {
+        guard validSticker(id) else { return nil }
+        try await beginImage()
+        defer { activeImages -= 1 }
+        if let image = stickerImages[id] { return image }
+        let reply: StickerImageReply = try await authorized("v1/stickers/image", method: "POST", body: ["id": id])
+        try Task.checkCancellation()
+        guard let data = mediaData(reply.image) else { return nil }
+        if stickerImages.count >= 48 || stickerImages.values.reduce(0, { $0 + $1.count }) > 8_000_000 {
+            stickerImages.removeAll()
+        }
+        stickerImages[id] = data
+        return data
+    }
+    func sendSticker(chatID: String, sticker: Sticker) async -> Bool {
+        guard chat?.id == chatID, validSticker(sticker.id) else { return false }
+        return await sendContent(sticker.id, isSticker: true)
+    }
     func send(_ text: String) async -> Bool {
-        guard !busy, phase == .ready, auth?.canChat == true, let selected = chat, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              text.utf16.count <= 4096 else { return false }
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, text.utf16.count <= 4096 else { return false }
+        return await sendContent(text, isSticker: false)
+    }
+    private func sendContent(_ text: String, isSticker: Bool) async -> Bool {
+        guard !busy, foreground, phase == .ready, auth?.canChat == true, let selected = chat else { return false }
         let operation = startBusy(); defer { finishBusy(operation) }
         let requestEpoch = epoch
         let selection = chatSelection
-        if pendingText != text || pendingChatID != selected.id || pendingID == nil {
+        if pendingText != text || pendingIsSticker != isSticker || pendingChatID != selected.id || pendingID == nil {
+            pendingIsSticker = isSticker
             pendingText = text; pendingChatID = selected.id; pendingID = UUID().uuidString.lowercased()
         }
         do {
-            let result: Message = try await authorized(try chatPath(selected.id) + "/messages", method: "POST", body: ["text": text, "request_id": pendingID!])
+            let body = [(isSticker ? "sticker_id" : "text"): text, "request_id": pendingID!]
+            let result: Message = try await authorized(try chatPath(selected.id) + "/messages", method: "POST", body: body)
             guard chat?.id == selected.id, selection == chatSelection else { return false }
+            guard result.chat_id == selected.id, result.outgoing else {
+                errorMessage = "暂时无法确认发送结果，请刷新会话。"
+                return false
+            }
             if result.status == "failed" {
                 // A definitive failure keeps the draft. A later explicit button press gets
                 // a new UUID; uncertain network errors still reuse the previous UUID.
                 pendingID = nil
-                errorMessage = "消息发送失败，草稿已保留。请检查会话权限或稍后主动重试。"
+                errorMessage = isSticker ? "贴纸发送失败，请检查会话权限或重试。" : "消息发送失败，草稿已保留。请检查会话权限或稍后主动重试。"
                 return false
             }
             pendingText = nil; pendingID = nil; pendingChatID = nil; errorMessage = nil

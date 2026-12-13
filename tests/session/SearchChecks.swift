@@ -83,6 +83,14 @@ extension SessionChecks {
               "search chat opens normal conversation and clears results")
         store.back(); await eventually("chat result back") { !store.loadingChats }
 
+        APIClient.searchOverride = APIClient.json(["contacts":[],"chats":[],"messages":[],"has_more":false,"partial":false,
+            "public_users":[["id":"9","display_name":"New friend","username":"new_friend"],
+                            ["id":"8","display_name":"Another friend","username":"another_friend"]]])
+        store.updateSearchQuery("friend"); await store.retrySearch()
+        check(store.searchPublicUsers.count == 2 && store.searchContacts.isEmpty && store.searchErrorMessage == nil, "plain keywords show public-only results without a second search")
+        let publicAdded = await store.addSearchPublicContact(store.searchPublicUsers[0])
+        check(publicAdded && store.searchPublicUsers.count == 1 && store.searchPublicUsers.first?.id == "8", "adding a public match keeps unrelated matches visible")
+        APIClient.searchOverride = nil
         let beforeAdds = APIClient.addedUsernames.count
         let beforeSends = APIClient.sendRequestIDs.count
         store.updateSearchQuery("@new_friend"); await store.retrySearch()

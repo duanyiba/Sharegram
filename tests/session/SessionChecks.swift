@@ -56,6 +56,8 @@ import Foundation
     static var failContactAdd = false
     static var addedUsernames: [String] = []
     static var sendRequestIDs: [String] = []
+    static let stickerID = String(repeating: "s", count: 32)
+    static var stickerPosts: [String] = []
     static var searchRequests: [[String: String]] = []
     static var searchOverride: Data?
     static var contextOverride: Data?
@@ -112,8 +114,23 @@ import Foundation
         } else if path == "v1/users/login" || path == "v1/auth" {
             data = Self.authData
         } else if path == "v1/licenses/activate" {
+            if body?["key"] as? String == "no-free-account" {
+                throw APIError(status: 409, message: "unavailable", code: "NO_ACCOUNT_AVAILABLE")
+            }
             Self.account = Self.reservedAccount ?? "test-account"; Self.state = "ready"
             data = Self.authData
+        } else if path == "v1/profile" {
+            precondition(method == "POST")
+            data = Self.json(["user":["id":"7","display_name":"林晓","username":"lin_xiao"],"bio":"简介","avatar":"AQID"])
+        } else if path == "v1/avatar" {
+            precondition(method == "POST" && body?["user_id"] as? String == "7")
+            data = Self.json(["avatar":"BAUG"])
+        } else if path == "v1/stickers" {
+            precondition(method == "POST" && body?.isEmpty == true)
+            data = Self.json(["stickers":[["id":Self.stickerID,"emoji":"🙂"],["id":"bad","emoji":"🙂"]]])
+        } else if path == "v1/stickers/image" {
+            precondition(method == "POST" && body?["id"] as? String == Self.stickerID)
+            data = Self.json(["image":"AQID"])
         } else if path == "v1/licenses/renew" {
             precondition(method == "POST" && body?.count == 1 && body?["key"] is String)
             Self.renewalKeys.append(body?["key"] as! String); Self.renewalTokens.append(token ?? "")
@@ -182,6 +199,10 @@ import Foundation
             } else { data = Self.contactChat }
         } else if path.hasSuffix("/messages") && method == "POST" {
             Self.sendRequestIDs.append(body?["request_id"] as? String ?? "")
+            if let sticker = body?["sticker_id"] as? String {
+                precondition(body?.count == 2 && body?["text"] == nil)
+                Self.stickerPosts.append(sticker)
+            }
             if Self.holdNextSend {
                 Self.holdNextSend = false
                 data = try await withCheckedThrowingContinuation { Self.heldSend = $0 }
@@ -216,10 +237,24 @@ import Foundation
         await store.refreshContacts()
         check(store.phase == .waiting && store.auth?.canActivate == true && !APIClient.paths.contains("v1/chats"), "unbound login is authenticated without requesting chats")
         check(!APIClient.paths.contains("v1/contacts"), "unbound login cannot fetch contacts")
+        let failure = await store.activate("no-free-account")
+        check(failure?.contains("暂无可用的已授权账号") == true && store.errorMessage == nil && store.contactsErrorMessage == nil && store.auth?.canActivate == true, "activation failure returned to settings only")
+        let blocked = try? await store.profile(.contact("7"))
+        check(blocked == nil && !APIClient.paths.contains("v1/profile"), "profile is not requested before activation")
         await store.activate("isolated-license")
         check(store.auth?.expires_at != nil && store.auth?.user?.license_expires_at != nil, "binding exposes expiry and opens real service")
         await eventually("initial list") { store.chats.count == 1 && !store.loadingChats }
         check(store.phase == .ready && store.auth?.canChat == true, "real ready state loads conversations")
+        let photo = try? await store.avatar(.contact("7"))
+        check(photo == Data([4,5,6]), "avatar decodes only inside active content scope")
+        let person = try? await store.profile(.contact("7"))
+        check(person?.bio == "简介" && store.chat == nil, "viewing a profile does not open a chat")
+        let wrongPerson = try? await store.profile(.username("lin_xiao", "9"))
+        check(wrongPerson == nil, "profile rejects a different public user")
+        let stickers = try! await store.loadStickers()
+        check(stickers.count == 1 && stickers[0].id == APIClient.stickerID, "sticker picker excludes invalid sticker IDs")
+        let bitmap = try? await store.stickerImage(stickers[0].id)
+        check(bitmap == Data([1,2,3]), "sticker image uses authorized transport")
         let chat = store.chats[0]
 
         APIClient.holdNextMessages = true
@@ -231,6 +266,10 @@ import Foundation
         check(APIClient.paths.count == requestCount, "overlapping refresh does not duplicate request")
         APIClient.heldMessages?.resume(returning: APIClient.messages); APIClient.heldMessages = nil
         await eventually("initial message completion") { !store.loadingMessages && store.messages.count == 1 }
+        let rejectedSticker = await store.sendSticker(chatID: "11", sticker: stickers[0])
+        check(!rejectedSticker && APIClient.stickerPosts.isEmpty, "sticker from another chat is not sent")
+        let acceptedSticker = await store.sendSticker(chatID: "10", sticker: stickers[0])
+        check(acceptedSticker && APIClient.stickerPosts == [APIClient.stickerID], "sticker submission uses a separate request field")
         check(store.messages[0].id == "101", "messages populate after successful load")
 
         APIClient.holdNextMessages = true

@@ -104,4 +104,8 @@ let searchMessage = Message(id: "101", chat_id: "10", text: "Text", outgoing: fa
 precondition(SearchMessage(chat: searchChat, message: searchMessage).id != SearchMessage(chat: otherSearchChat, message: searchMessage).id,
              "message hit identity includes chat to avoid cross-chat collisions")
 print("PASS: 4 decoded search contract checks")
+let receipt = try JSONDecoder().decode(Message.self, from: Data(#"{"id":"4","chat_id":"10","date":1,"text":"","outgoing":true,"status":"sent","is_read":false,"sticker":{"id":"sample","emoji":"🙂"}}"#.utf8))
+precondition(receipt.is_read == false && receipt.sticker?.emoji == "🙂")
+precondition(searchMessage.is_read == nil && searchMessage.sticker == nil)
+print("PASS: 2 decoded receipt and sticker checks")
 
