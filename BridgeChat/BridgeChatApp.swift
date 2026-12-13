@@ -1247,6 +1247,7 @@ private struct StickerArtwork: View {
     let sending: Bool
     let onSelect: (() -> Void)?
     @State private var bitmap: UIImage?
+    @State private var useEmoji = false
     @State private var loading = true
     @State private var attempt = 0
 
@@ -1265,6 +1266,10 @@ private struct StickerArtwork: View {
                     } else {
                         Image(uiImage: bitmap).resizable().scaledToFit().accessibilityLabel("贴纸 \(sticker.emoji)")
                     }
+                } else if useEmoji {
+                    // An incoming animated sticker can lack a static preview.
+                    Text(sticker.emoji).font(.system(size: 88)).lineLimit(1).minimumScaleFactor(0.5)
+                        .accessibilityLabel("贴纸 \(sticker.emoji)")
                 } else {
                     // Do not send an image whose preview is unavailable.
                     Button { attempt += 1 } label: {
@@ -1292,9 +1297,18 @@ private struct StickerArtwork: View {
                     bitmap = image
                     return
                 }
-                guard !Task.isCancelled, let data = try? await store.stickerImage(sticker.id),
-                      !Task.isCancelled else { return }
-                bitmap = decode(data)
+                do {
+                    try Task.checkCancellation()
+                    let data = try await store.stickerImage(sticker.id)
+                    guard !Task.isCancelled else { return }
+                    if let data = data {
+                        bitmap = decode(data)
+                    } else {
+                        useEmoji = onSelect == nil && !sticker.emoji.isEmpty
+                    }
+                } catch {
+                    if !Task.isCancelled { useEmoji = false }
+                }
             }
     }
 

@@ -142,18 +142,34 @@ cleanup() {
   xcrun simctl delete "$device" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
-xcrun simctl boot "$device"
-xcrun simctl bootstatus "$device" -b
-xcrun simctl status_bar "$device" override --time '9:41' --dataNetwork wifi --wifiMode active --wifiBars 3 --batteryState charged --batteryLevel 100
-xcrun simctl install "$device" "$build_root/FixtureData/Build/Products/Debug-iphonesimulator/BridgeChat.app"
+prepare_preview() {
+  xcrun simctl bootstatus "$device" -b || return 1
+  xcrun simctl status_bar "$device" override --time '9:41' --dataNetwork wifi --wifiMode active --wifiBars 3 --batteryState charged --batteryLevel 100 || return 1
+  xcrun simctl install "$device" "$build_root/FixtureData/Build/Products/Debug-iphonesimulator/BridgeChat.app" || return 1
+}
+capture_fixture() {
+  local screen="$1" appearance="$2"
+  xcrun simctl ui "$device" appearance "$appearance" || return 1
+  xcrun simctl terminate "$device" app.bridgechat.ios.preview >/dev/null 2>&1 || true
+  SIMCTL_CHILD_BRIDGECHAT_FIXTURE_SCREEN="$screen" xcrun simctl launch "$device" app.bridgechat.ios.preview -AppleLanguages '(zh-Hans)' -AppleLocale zh_CN || return 1
+  sleep 3
+  xcrun simctl io "$device" screenshot --display=1 "$build_root/fixture-$screen.png" || return 1
+  [[ -s "$build_root/fixture-$screen.png" ]] || return 1
+  cp "$build_root/fixture-$screen.png" "$artifact_dir/ios-fixture-$screen.png"
+}
+prepare_preview
+recoveries=0
 for screen in chats-light chats-dark chats-unbound settings-unbound settings-bound chat-light chat-dark contacts-light contacts-dark contacts-unbound chats-timed contacts-timed settings-timed settings-reserved search-light search-dark search-empty search-context profile chat-stickers settings-unbound-failed; do
   appearance=light
   [[ "$screen" != *dark ]] || appearance=dark
-  xcrun simctl ui "$device" appearance "$appearance"
-  xcrun simctl terminate "$device" app.bridgechat.ios.preview >/dev/null 2>&1 || true
-  SIMCTL_CHILD_BRIDGECHAT_FIXTURE_SCREEN="$screen" xcrun simctl launch "$device" app.bridgechat.ios.preview -AppleLanguages '(zh-Hans)' -AppleLocale zh_CN
-  sleep 3
-  xcrun simctl io "$device" screenshot --display=1 "$artifact_dir/ios-fixture-$screen.png"
+  until capture_fixture "$screen" "$appearance"; do
+    recoveries=$((recoveries + 1))
+    if (( recoveries > 3 )); then echo "Failed to capture $screen after simulator recovery" >&2; exit 1; fi
+    echo "Simulator interrupted during $screen, booting a fresh fixture device ($recoveries/3)"
+    cleanup
+    device="$(xcrun simctl create "BridgeChat-fixture-$$-$recoveries" "$device_type" "$runtime")"
+    prepare_preview
+  done
 done
 python3 - "$PWD" "$build_root" "$artifact_dir" <<'PY'
 from pathlib import Path
