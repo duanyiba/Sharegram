@@ -19,7 +19,7 @@ prefix, views = original.split('struct RootScreen: View {', 1)
 assert '@main @MainActor struct BridgeChatApp' in prefix
 marker = '@State private var tab: MainTab = .chats'
 assert views.count(marker) == 1
-views = views.replace(marker, '@State private var tab: MainTab = ProcessInfo.processInfo.environment["BRIDGECHAT_FIXTURE_SCREEN", default: ""].contains("settings") ? .settings : .chats')
+views = views.replace(marker, '@State private var tab: MainTab = ProcessInfo.processInfo.environment["BRIDGECHAT_FIXTURE_SCREEN", default: ""].contains("settings") ? .settings : ProcessInfo.processInfo.environment["BRIDGECHAT_FIXTURE_SCREEN", default: ""].contains("contacts") ? .contacts : .chats')
 host = r'''import SwiftUI
 import UIKit
 @main @MainActor struct FixtureApp: App {
@@ -27,11 +27,16 @@ import UIKit
     init() {
         let fixture = SessionStore()
         let screen = ProcessInfo.processInfo.environment["BRIDGECHAT_FIXTURE_SCREEN", default: "chats-light"]
-        let unbound = screen.contains("unbound")
+        let unbound = screen.contains("unbound") || screen.contains("reserved")
+        let timed = screen.contains("timed")
         let now = Date().timeIntervalSince1970
         let expiry: Any = unbound ? NSNull() : now + 30 * 86400
-        let user: [String: Any] = ["id":"visual-fixture", "username":"界面验收", "account_id":unbound ? NSNull() : "fixture-account", "license_expires_at":expiry]
-        let auth: [String: Any] = ["state":unbound ? "unassigned" : "ready", "mode":"telegram", "user":user, "server_time":now, "expires_at":expiry]
+        let reserved: Any = screen.contains("reserved") || (!unbound && !timed) ? "fixture-account" : NSNull()
+        let user: [String: Any] = ["id":"visual-fixture", "username":"界面验收", "account_id":unbound ? NSNull() : "fixture-account", "license_expires_at":expiry, "reserved_account_id":reserved]
+        let auth: [String: Any] = ["state":unbound ? "unassigned" : "ready", "mode":"telegram", "user":user, "server_time":now, "expires_at":expiry,
+            "license_kind":unbound ? NSNull() : (timed ? "timed" : "exclusive"),
+            "content_policy":unbound ? NSNull() : (timed ? "since_activation" : "telegram_full"),
+            "content_scope":unbound ? NSNull() : (timed ? "fixture-timed" : "fixture-exclusive")]
         fixture.auth = try! JSONDecoder().decode(AuthReply.self, from: JSONSerialization.data(withJSONObject: auth))
         fixture.phase = unbound ? .waiting : .ready
         let titles = ["产品交流", "周末计划", "设计笔记", "读书小组", "旅行清单", "工作备忘"]
@@ -40,6 +45,11 @@ import UIKit
             fixture.chats = titles.enumerated().map { index, title in
                 Chat(id:String(10+index), title:title, last_message:previews[index], unread_count:index == 0 ? 3 : index == 3 ? 1 : 0)
             }
+            fixture.contacts = [
+                Contact(id:"7", display_name:"林晓", username:"lin_xiao"),
+                Contact(id:"8", display_name:"陈晨", username:nil),
+                Contact(id:"9", display_name:"Alex", username:"alex_example")
+            ]
         }
         if screen.hasPrefix("chat-") {
             fixture.chat = fixture.chats[0]
@@ -77,7 +87,7 @@ xcrun simctl boot "$device"
 xcrun simctl bootstatus "$device" -b
 xcrun simctl status_bar "$device" override --time '9:41' --dataNetwork wifi --wifiMode active --wifiBars 3 --batteryState charged --batteryLevel 100
 xcrun simctl install "$device" "$build_root/FixtureData/Build/Products/Debug-iphonesimulator/BridgeChat.app"
-for screen in chats-light chats-dark chats-unbound settings-unbound settings-bound chat-light chat-dark; do
+for screen in chats-light chats-dark chats-unbound settings-unbound settings-bound chat-light chat-dark contacts-light contacts-dark contacts-unbound chats-timed contacts-timed settings-timed settings-reserved; do
   appearance=light
   [[ "$screen" != *dark ]] || appearance=dark
   xcrun simctl ui "$device" appearance "$appearance"
@@ -93,7 +103,7 @@ source, build, artifacts = map(Path, sys.argv[1:])
 digest = hashlib.sha256((source/'BridgeChat/BridgeChatApp.swift').read_text('utf-8').encode()).hexdigest()
 assert digest == (build/'fixture-production-ui.sha256').read_text('ascii')
 files = sorted(artifacts.glob('ios-fixture-*.png'))
-assert len(files) == 7 and all(p.stat().st_size > 10000 for p in files)
+assert len(files) == 14 and all(p.stat().st_size > 10000 for p in files)
 report = {'ok':True, 'production_source_unchanged':True, 'production_ui_sha256':digest,
           'scope':'Separate simulator-only fixture host. Real UI views, synthetic visual data. Not real account authorization; fixture host is excluded from the delivered IPA.',
           'screenshots':{p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in files}}

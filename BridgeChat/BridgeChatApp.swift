@@ -157,7 +157,7 @@ struct LoginScreen: View {
     }
 }
 
-private enum MainTab { case chats, settings }
+private enum MainTab { case chats, contacts, settings }
 
 private struct MainScreen: View {
     @EnvironmentObject private var store: SessionStore
@@ -165,14 +165,15 @@ private struct MainScreen: View {
     var body: some View {
         Group {
             if let chat = store.chat, store.auth?.canChat == true {
-                ChatScreen(chat: chat).id(chat.id)
+                ChatScreen(chat: chat, backTitle: tab == .contacts ? "好友" : "聊天").id(chat.id).id(store.auth?.contentIdentity)
             } else {
                 Group {
                     if tab == .chats { ChatListScreen { tab = .settings } }
+                    else if tab == .contacts { ContactsScreen { tab = .settings } }
                     else { AccountScreen() }
                 }
                 .safeAreaInset(edge: .bottom, spacing: 0) {
-                    FloatingTabs(selection: $tab).padding(.horizontal, 30).padding(.top, 8).padding(.bottom, 8)
+                    FloatingTabs(selection: $tab).padding(.horizontal, 16).padding(.top, 8).padding(.bottom, 8)
                 }
             }
         }
@@ -185,9 +186,10 @@ private struct FloatingTabs: View {
     var body: some View {
         HStack(spacing: 4) {
             tab("聊天", symbol: "bubble.left.and.bubble.right.fill", value: .chats)
+            tab("好友", symbol: "person.2.fill", value: .contacts)
             tab("设置", symbol: "gearshape.fill", value: .settings)
         }
-        .padding(6).frame(maxWidth: 330).modifier(GlassSurface(radius: 32))
+        .padding(6).frame(maxWidth: 430).modifier(GlassSurface(radius: 36))
         .shadow(color: Color.black.opacity(0.07), radius: 14, y: 5)
         .accessibilityElement(children: .contain).accessibilityLabel("主导航")
     }
@@ -195,16 +197,17 @@ private struct FloatingTabs: View {
         Button {
             withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) { selection = value }
         } label: {
-            HStack(spacing: 8) {
-                Image(systemName: symbol).font(.system(size: 19, weight: .semibold))
-                Text(title).font(.subheadline.weight(.semibold))
+            VStack(spacing: 4) {
+                Image(systemName: symbol).font(.system(size: 19, weight: .semibold)).accessibilityHidden(true)
+                Text(title).font(.caption.weight(.semibold)).multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             .foregroundColor(selection == value ? ChatTheme.accent : .secondary)
-            .frame(maxWidth: .infinity).frame(minHeight: 48)
+            .padding(.vertical, 4).frame(maxWidth: .infinity).frame(minHeight: 56)
             .background(selection == value ? ChatTheme.accent.opacity(0.12) : Color.clear, in: Capsule())
             .contentShape(Capsule())
         }
-        .buttonStyle(.plain).accessibilityAddTraits(selection == value ? .isSelected : [])
+        .buttonStyle(.plain).accessibilityLabel(title).accessibilityAddTraits(selection == value ? .isSelected : [])
     }
 }
 
@@ -232,7 +235,7 @@ struct ChatListScreen: View {
                             .font(.system(size: 44, weight: .light)).foregroundColor(ChatTheme.accent)
                         Text(store.auth?.canActivate == true ? "还未开通聊天" : store.auth?.waitingTitle ?? "正在确认账号状态")
                             .font(.title2.bold())
-                        Text(store.auth?.canActivate == true ? "在设置中绑定卡密，开通后即可同步真实会话。" : store.auth?.waitingDetail ?? "请稍后刷新账号状态。")
+                        Text(store.auth?.canActivate == true ? "在设置中绑定卡密，开通后按卡类型查看相应会话。" : store.auth?.waitingDetail ?? "请稍后刷新账号状态。")
                             .font(.subheadline).foregroundColor(.secondary).multilineTextAlignment(.center)
                         Button("前往设置", action: openSettings).buttonStyle(ChatPrimaryButtonStyle())
                         ErrorNotice()
@@ -242,6 +245,7 @@ struct ChatListScreen: View {
         }
         .background(ChatTheme.surface.ignoresSafeArea()).navigationTitle("聊天").navigationBarTitleDisplayMode(.large)
         .onDisappear { search = ""; searching = false }
+        .onChange(of: store.auth?.contentIdentity) { _ in search = ""; searching = false }
     }
 
     private var chatList: some View {
@@ -307,7 +311,10 @@ struct ChatListScreen: View {
     private var emptyDetail: String {
         if !search.isEmpty { return "试试其他关键词，或查看全部会话。" }
         if unreadOnly { return "当前会话没有未读消息。" }
-        return store.errorMessage != nil ? "检查网络后重试，已有账号状态会保留。" : "已有的 Telegram 会话会显示在这里，下拉可以刷新。"
+        if store.errorMessage != nil { return "检查网络后重试，已有账号状态会保留。" }
+        return store.auth?.licenseKind == .timed
+            ? "本次激活后的新增会话会显示在这里，激活前的旧记录不会导入。"
+            : "此专属账号原有的 Telegram 会话会显示在这里，下拉可以刷新。"
     }
     private func filter(_ title: String, active: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
@@ -316,6 +323,233 @@ struct ChatListScreen: View {
                 Capsule().fill(active ? ChatTheme.accent : Color.clear).frame(height: 3)
             }.padding(.top, 8).frame(minWidth: 44, minHeight: 44)
         }.buttonStyle(.plain).accessibilityAddTraits(active ? .isSelected : [])
+    }
+}
+
+struct ContactsScreen: View {
+    @EnvironmentObject private var store: SessionStore
+    let openSettings: () -> Void
+    @State private var search = ""
+    @State private var viewIsActive = false
+    @State private var viewLifecycle = UUID()
+    @State private var showAddContact = false
+    @FocusState private var searching: Bool
+    private var query: String { search.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var visibleContacts: [Contact] {
+        guard !query.isEmpty else { return store.contacts }
+        let usernameQuery = query.hasPrefix("@") ? String(query.dropFirst()) : query
+        return store.contacts.filter {
+            $0.display_name.localizedCaseInsensitiveContains(query) ||
+            ($0.username?.localizedCaseInsensitiveContains(usernameQuery) == true)
+        }
+    }
+    private var contactError: String? {
+        guard let message = store.contactsErrorMessage, !message.isEmpty else { return nil }
+        return message
+    }
+
+    var body: some View {
+        Group {
+            if store.auth?.canChat == true { contactsList }
+            else {
+                ScrollView {
+                    VStack(spacing: 16) {
+                        Image(systemName: store.auth?.canActivate == true ? "person.2" : "hourglass")
+                            .font(.system(size: 44, weight: .light)).foregroundColor(ChatTheme.accent)
+                        Text(store.auth?.canActivate == true ? "还未开通好友" : store.auth?.waitingTitle ?? "正在确认账号状态")
+                            .font(.title2.bold())
+                        Text(store.auth?.canActivate == true ? "在设置中绑定卡密，开通后按卡类型查看相应好友。" : store.auth?.waitingDetail ?? "请稍后刷新账号状态。")
+                            .font(.subheadline).foregroundColor(.secondary).multilineTextAlignment(.center)
+                        Button("前往设置", action: openSettings).buttonStyle(ChatPrimaryButtonStyle())
+                        ErrorNotice()
+                    }.frame(maxWidth: 360).padding(.horizontal, 28).padding(.top, 90).padding(.bottom, 32).frame(maxWidth: .infinity)
+                }.refreshable { await store.refreshStatus() }
+            }
+        }
+        .background(ChatTheme.surface.ignoresSafeArea()).navigationTitle("好友").navigationBarTitleDisplayMode(.large)
+        .toolbar {
+            ToolbarItem(placement: .navigationBarTrailing) {
+                if store.auth?.canChat == true {
+                    Button { store.contactsErrorMessage = nil; showAddContact = true } label: {
+                        Image(systemName: "person.badge.plus")
+                    }.accessibilityLabel("添加好友").disabled(store.openingContactID != nil || store.addingContact)
+                }
+            }
+        }
+        .sheet(isPresented: $showAddContact) { AddContactScreen().environmentObject(store) }
+        .task(id: store.auth?.contentIdentity) {
+            guard store.phase == .ready, store.auth?.canChat == true else { return }
+            await store.refreshContacts()
+        }
+        .onAppear { viewIsActive = true }
+        .onDisappear {
+            viewIsActive = false; viewLifecycle = UUID(); search = ""; searching = false
+            store.cancelContactOpening()
+            showAddContact = false; store.cancelContactAdding()
+        }
+        .onChange(of: store.auth?.contentIdentity) { _ in
+            viewLifecycle = UUID(); search = ""; searching = false
+            store.cancelContactOpening()
+            showAddContact = false; store.cancelContactAdding()
+        }
+    }
+
+    private var contactsList: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 9) {
+                Image(systemName: "magnifyingglass").foregroundColor(.secondary)
+                TextField("搜索姓名或用户名", text: $search).disableAutocorrection(true).textInputAutocapitalization(.never)
+                    .focused($searching).submitLabel(.search).onSubmit { searching = false }
+                    .accessibilityIdentifier("contacts.search")
+                if store.loadingContacts { ProgressView().scaleEffect(0.8).accessibilityLabel("正在同步好友") }
+                if !search.isEmpty {
+                    Button { search = "" } label: { Image(systemName: "xmark.circle.fill").foregroundColor(.secondary) }
+                        .frame(width: 44, height: 44).accessibilityLabel("清除好友搜索")
+                }
+            }.padding(.horizontal, 12).frame(minHeight: 44)
+                .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 13))
+                .padding(.horizontal, 16).padding(.top, 4).padding(.bottom, 14)
+            Divider()
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    if let message = contactError {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Label(message, systemImage: "exclamationmark.circle.fill")
+                                .font(.footnote).foregroundColor(.red).fixedSize(horizontal: false, vertical: true)
+                            Button("重新同步好友") { Task { await store.refreshContacts() } }
+                                .font(.subheadline.weight(.medium)).frame(minHeight: 44)
+                                .disabled(store.loadingContacts || store.openingContactID != nil)
+                        }.padding(12).frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Color.red.opacity(0.07), in: RoundedRectangle(cornerRadius: 12)).padding(16)
+                    }
+                    if visibleContacts.isEmpty { emptyContacts.padding(.horizontal, 28).padding(.vertical, 64) }
+                    else {
+                        ForEach(visibleContacts) { contact in
+                            Button {
+                                guard store.openingContactID == nil, store.auth?.canChat == true else { return }
+                                searching = false
+                                let lifecycle = viewLifecycle
+                                Task {
+                                    guard viewIsActive, lifecycle == viewLifecycle else { return }
+                                    await store.openContact(contact)
+                                }
+                            } label: {
+                                ContactRow(contact: contact, opening: store.openingContactID == contact.id)
+                            }.buttonStyle(ChatRowButtonStyle()).disabled(store.openingContactID != nil)
+                            Divider().padding(.leading, 80)
+                        }
+                    }
+                }.frame(maxWidth: .infinity).padding(.bottom, 24)
+            }.refreshable { await store.refreshContacts() }.dismissKeyboardOnScroll().accessibilityLabel("Telegram 好友列表")
+        }
+    }
+
+    @ViewBuilder private var emptyContacts: some View {
+        if store.loadingContacts && store.contacts.isEmpty {
+            VStack(spacing: 16) {
+                ProgressView()
+                Text("正在同步好友…").font(.subheadline).foregroundColor(.secondary)
+            }.frame(maxWidth: .infinity)
+        } else {
+            VStack(spacing: 12) {
+                Image(systemName: contactError != nil && store.contacts.isEmpty ? "wifi.exclamationmark" : "person.2")
+                    .font(.system(size: 42, weight: .light)).foregroundColor(ChatTheme.accent)
+                Text(!query.isEmpty ? "没有找到好友" : contactError != nil ? "暂时无法加载好友" : "暂无好友")
+                    .font(.title3.weight(.semibold))
+                Text(!query.isEmpty ? "试试其他姓名或用户名。" : contactError != nil ? "检查网络后重新同步。" : store.auth?.licenseKind == .timed
+                     ? "本次激活后新增的好友会显示在这里，不导入激活前的原有联系人。"
+                     : "此专属账号原有的 Telegram 联系人会显示在这里，下拉可以刷新。")
+                    .font(.subheadline).foregroundColor(.secondary).multilineTextAlignment(.center)
+                if !query.isEmpty {
+                    Button("显示全部好友") { search = ""; searching = false }.frame(minHeight: 44)
+                } else if contactError == nil {
+                    Button("刷新好友") { Task { await store.refreshContacts() } }
+                        .frame(minHeight: 44).disabled(store.loadingContacts || store.openingContactID != nil)
+                }
+            }.frame(maxWidth: .infinity)
+        }
+    }
+}
+
+private struct AddContactScreen: View {
+    @EnvironmentObject private var store: SessionStore
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var username = ""
+    @State private var viewIsActive = false
+    @FocusState private var usernameFocused: Bool
+    var body: some View {
+        AppNavigation {
+            Form {
+                Section {
+                    TextField("Telegram 用户名", text: $username)
+                        .textInputAutocapitalization(.never).disableAutocorrection(true).focused($usernameFocused)
+                        .submitLabel(.done).onSubmit(add).accessibilityIdentifier("contacts.add.username")
+                    Text("可以输入 @ 开头的用户名。添加后，此人会成为当前 Telegram 账号的联系人；不会自动发送消息。")
+                        .font(.footnote).foregroundColor(.secondary)
+                    if store.auth?.licenseKind == .timed {
+                        Text("时长卡仅展示本次激活后的新增记录，添加好友不会导入旧消息。")
+                            .font(.footnote).foregroundColor(.secondary)
+                    }
+                } header: { Text("按用户名添加") }
+                if let error = store.contactsErrorMessage {
+                    Section { Text(error).font(.footnote).foregroundColor(.red) }
+                }
+                Section {
+                    Button(action: add) {
+                        HStack(spacing: 8) {
+                            if store.addingContact { ProgressView() }
+                            Text("添加好友")
+                        }.frame(maxWidth: .infinity, minHeight: 44)
+                    }.disabled(store.addingContact || username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.auth?.canChat != true)
+                }
+            }.navigationTitle("添加好友").navigationBarTitleDisplayMode(.inline)
+                .toolbar { ToolbarItem(placement: .navigationBarLeading) { Button("取消") { dismiss() } } }
+        }.tint(ChatTheme.accent)
+        .onAppear { viewIsActive = true }
+        .onDisappear { clearInput() }
+        .onChange(of: store.auth?.contentIdentity) { _ in clearInput(); dismiss() }
+        .onChange(of: scenePhase) { if $0 != .active { clearInput(); dismiss() } }
+    }
+    private func add() {
+        guard !store.addingContact, let identity = store.auth?.contentIdentity else { return }
+        let submitted = username
+        usernameFocused = false
+        Task {
+            guard viewIsActive, store.auth?.contentIdentity == identity else { return }
+            if await store.addContact(submitted), viewIsActive, store.auth?.contentIdentity == identity {
+                username = ""; dismiss()
+            }
+        }
+    }
+    private func clearInput() {
+        viewIsActive = false; username = ""; usernameFocused = false
+        store.cancelContactAdding()
+    }
+}
+
+private struct ContactRow: View {
+    let contact: Contact
+    let opening: Bool
+    private var username: String? {
+        guard let name = contact.username?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty else { return nil }
+        return name.hasPrefix("@") ? name : "@" + name
+    }
+    private var name: String {
+        let value = contact.display_name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return value.isEmpty ? username ?? "未命名联系人" : value
+    }
+    var body: some View {
+        HStack(spacing: 12) {
+            Avatar(title: name, size: 52)
+            VStack(alignment: .leading, spacing: 5) {
+                Text(name).font(.body.weight(.semibold)).foregroundColor(.primary).lineLimit(1)
+                Text(username ?? "Telegram 联系人").font(.subheadline).foregroundColor(.secondary).lineLimit(1)
+            }.frame(maxWidth: .infinity, alignment: .leading)
+            if opening { ProgressView().accessibilityLabel("正在打开会话") }
+            else { Image(systemName: "bubble.left").font(.body).foregroundColor(ChatTheme.accent).accessibilityHidden(true) }
+        }.padding(.horizontal, 16).padding(.vertical, 10).contentShape(Rectangle())
+            .accessibilityElement(children: .combine).accessibilityHint("打开与此好友的会话")
     }
 }
 
@@ -351,6 +585,7 @@ struct ChatScreen: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
     let chat: Chat
+    let backTitle: String
     @State private var text = ""
     @State private var composerFocused = false
     @State private var composerHeight: CGFloat = 42
@@ -361,6 +596,8 @@ struct ChatScreen: View {
     @State private var firstVisibleID: String?
     private let bottomID = "message-list-bottom"
     private var canSend: Bool { !store.busy && store.auth?.canChat == true && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && text.utf16.count <= 4096 }
+
+    init(chat: Chat, backTitle: String = "聊天") { self.chat = chat; self.backTitle = backTitle }
 
     var body: some View {
         GeometryReader { viewport in
@@ -432,7 +669,7 @@ struct ChatScreen: View {
         .navigationTitle("").navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .navigationBarLeading) {
-                Button { clearDraft(); store.back() } label: { Label("聊天", systemImage: "chevron.left") }.accessibilityLabel("返回聊天列表")
+                Button { clearDraft(); store.back() } label: { Label(backTitle, systemImage: "chevron.left") }.accessibilityLabel("返回\(backTitle)列表")
             }
             ToolbarItem(placement: .principal) {
                 HStack(spacing: 9) {
@@ -456,6 +693,10 @@ struct ChatScreen: View {
             VStack(spacing: 12) {
                 Image(systemName: store.errorMessage == nil ? "bubble.left" : "wifi.exclamationmark").font(.system(size: 34, weight: .light)).foregroundColor(ChatTheme.accent)
                 Text(store.errorMessage == nil ? "还没有文字消息" : "消息暂时无法加载").font(.headline)
+                if store.errorMessage == nil && store.auth?.licenseKind == .timed {
+                    Text("这里只显示本次激活后产生的消息。").font(.subheadline).foregroundColor(.secondary)
+                        .multilineTextAlignment(.center)
+                }
                 if store.errorMessage != nil { Button("重新加载") { Task { await store.refreshCurrentChat() } }.frame(minHeight: 44) }
             }
         }
@@ -610,10 +851,20 @@ struct AccountScreen: View {
                 if let expiry = expiry {
                     settingsValue("有效期至", symbol: "clock", value: Date(timeIntervalSince1970: expiry).formatted(date: .abbreviated, time: .shortened))
                 }
+                if let kind = store.auth?.licenseKind, store.auth?.user?.account_id != nil {
+                    settingsValue("卡类型", symbol: "key", value: kind == .exclusive ? "专属卡" : "时长卡")
+                    Text(store.auth?.contentDescription ?? "").font(.footnote).foregroundColor(.secondary)
+                }
+                if store.auth?.hasReservedAccount == true {
+                    settingsValue("专属账号归属", symbol: "person.crop.circle.badge.checkmark", value: "已保留")
+                    Text("到期后仍保留专属账号归属，但需绑定有效卡密恢复使用；保留归属不会延长使用期限。")
+                        .font(.footnote).foregroundColor(.secondary)
+                }
             } header: { Text("账号") }
             if store.auth?.canActivate == true {
                 Section {
-                    Text("绑定管理员提供的卡密后，系统会为你分配可用账号。").font(.subheadline).foregroundColor(.secondary)
+                    Text(store.auth?.hasReservedAccount == true ? "绑定有效卡密，恢复保留账号的使用权。" : "绑定管理员提供的卡密后，按卡类型开通使用权限。")
+                        .font(.subheadline).foregroundColor(.secondary)
                     SecureField("输入卡密", text: $key).textInputAutocapitalization(.never).disableAutocorrection(true)
                         .focused($keyFocused).submitLabel(.go).onSubmit(activate).frame(minHeight: 44)
                         .accessibilityIdentifier("settings.activationCode")

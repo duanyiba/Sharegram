@@ -1,31 +1,76 @@
 import Foundation
 
-func reply(mode: String?, state: String, assigned: Bool) throws -> AuthReply {
-    var user: [String: Any] = ["id": "fixture", "username": "fixture"]
+func payload(mode: String?, state: String, assigned: Bool) -> [String: Any] {
+    var user: [String: Any] = ["id": "fixture", "username": "fixture", "reserved_account_id": NSNull()]
     if assigned { user["account_id"] = "tg_fixture" }
-    var value: [String: Any] = ["state": state, "user": user]
+    var value: [String: Any] = ["state": state, "user": user,
+        "license_kind": assigned ? "exclusive" as Any : NSNull(),
+        "content_policy": assigned ? "telegram_full" as Any : NSNull(),
+        "content_scope": assigned ? "opaque/scope-a" as Any : NSNull()]
     if let mode = mode { value["mode"] = mode }
-    return try JSONDecoder().decode(AuthReply.self, from: JSONSerialization.data(withJSONObject: value))
+    return value
 }
-
+func decode(_ value: [String: Any]) throws -> AuthReply {
+    try JSONDecoder().decode(AuthReply.self, from: JSONSerialization.data(withJSONObject: value))
+}
 var checked = 0
+func check(_ condition: Bool, _ label: String) {
+    precondition(condition, label); checked += 1
+}
 for mode in [nil, "", "demo", "unconfigured", "unknown"] as [String?] {
     for state in ["ready", "unassigned", "unsupported", "loading"] {
-        let value = try reply(mode: mode, state: state, assigned: true)
-        precondition(!value.canChat && !value.canActivate)
-        precondition(value.waitingTitle == "等待服务器配置")
-        checked += 1
+        let value = try decode(payload(mode: mode, state: state, assigned: true))
+        check(!value.canChat && !value.canActivate && value.waitingTitle == "等待服务器配置", "non-Telegram responses stay blocked")
     }
 }
-let ready = try reply(mode: "telegram", state: "ready", assigned: true)
-precondition(ready.canChat && !ready.canActivate)
-let noAccount = try reply(mode: "telegram", state: "ready", assigned: false)
-precondition(!noAccount.canChat && !noAccount.canActivate)
-let unassigned = try reply(mode: "telegram", state: "unassigned", assigned: false)
-precondition(!unassigned.canChat && unassigned.canActivate)
-for state in ["unsupported", "loading", "closed", "waiting_account", "unconfigured"] {
-    let value = try reply(mode: "telegram", state: state, assigned: true)
-    precondition(!value.canChat && !value.canActivate)
-    checked += 1
+let readyPayload = payload(mode: "telegram", state: "ready", assigned: true)
+let ready = try decode(readyPayload)
+check(ready.canChat && !ready.canActivate && ready.licenseKind == .exclusive, "exclusive full policy permits ready content")
+let noAccount = try decode(payload(mode: "telegram", state: "ready", assigned: false))
+check(!noAccount.canChat && !noAccount.canActivate, "ready without current use right denied")
+let unassignedPayload = payload(mode: "telegram", state: "unassigned", assigned: false)
+let unassigned = try decode(unassignedPayload)
+check(!unassigned.canChat && unassigned.canActivate, "explicit null contract permits unassigned activation")
+for state in ["unsupported", "loading", "closed", "waiting_account", "unconfigured", "policy_pending"] {
+    let value = try decode(payload(mode: "telegram", state: state, assigned: true))
+    check(!value.canChat && !value.canActivate, "nonready state denied: " + state)
 }
-print("PASS: \(checked + 3) service state fixtures; non-Telegram responses cannot enable chat or activation")
+var timedPayload = readyPayload
+timedPayload["license_kind"] = "timed"; timedPayload["content_policy"] = "since_activation"
+let timed = try decode(timedPayload)
+check(timed.canChat && timed.licenseKind == .timed, "timed isolated policy permits ready content")
+check(timed.contentIdentity != ready.contentIdentity, "card kind and policy are part of content identity")
+var changedScope = readyPayload; changedScope["content_scope"] = "opaque/scope-b"
+check(try decode(changedScope).contentIdentity != ready.contentIdentity, "scope change invalidates content identity")
+for key in ["license_kind", "content_policy", "content_scope"] {
+    var missing = readyPayload; missing.removeValue(forKey: key)
+    let value = try decode(missing)
+    check(!value.canChat && !value.canActivate && !value.hasContentContract, "missing contract field denied: " + key)
+    var missingUnassigned = unassignedPayload; missingUnassigned.removeValue(forKey: key)
+    check(try !decode(missingUnassigned).canActivate, "legacy activation contract denied: " + key)
+    var malformed = readyPayload; malformed[key] = ["unexpected": true]
+    let invalid = try decode(malformed)
+    check(!invalid.canChat && !invalid.hasContentContract, "malformed metadata decodes into denial: " + key)
+}
+for (key, value) in [("license_kind", "unknown"), ("content_policy", "unknown"),
+                     ("content_scope", ""), ("content_scope", " \n"),
+                     ("content_policy", "since_activation")] {
+    var invalid = readyPayload; invalid[key] = value
+    check(try !decode(invalid).canChat, "unknown, blank or mismatched policy denied")
+}
+var mismatchedTimed = timedPayload; mismatchedTimed["content_policy"] = "telegram_full"
+check(try !decode(mismatchedTimed).canChat, "timed card cannot request full Telegram history")
+var oldReady = readyPayload
+for key in ["license_kind", "content_policy", "content_scope"] { oldReady.removeValue(forKey: key) }
+check(try !decode(oldReady).canChat, "old ready response fails closed")
+var reserved = unassignedPayload
+reserved["user"] = ["id": "fixture", "username": "fixture", "account_id": NSNull(), "reserved_account_id": "owned-account"]
+let renewal = try decode(reserved)
+check(renewal.canActivate && !renewal.canChat && renewal.hasReservedAccount, "reserved ownership permits renewal but grants no content access")
+var pending = readyPayload
+pending["state"] = "policy_pending"
+pending["license_kind"] = NSNull(); pending["content_policy"] = NSNull(); pending["content_scope"] = NSNull()
+let preparing = try decode(pending)
+check(!preparing.canChat && !preparing.canActivate && preparing.waitingTitle == "正在准备数据范围", "baseline preparation remains waiting")
+print("PASS: \(checked) decoded service and content-policy checks")
+

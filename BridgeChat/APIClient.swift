@@ -38,6 +38,15 @@ struct PlatformUser: Decodable {
     let username: String
     let account_id: String?
     let license_expires_at: Double?
+    let reserved_account_id: String?
+}
+enum LicenseKind: String, Hashable { case exclusive, timed }
+struct ContentIdentity: Hashable {
+    let userID: String
+    let accountID: String
+    let kind: LicenseKind
+    let policy: String
+    let scope: String
 }
 struct AuthReply: Decodable {
     let token: String?
@@ -47,19 +56,79 @@ struct AuthReply: Decodable {
     let user: PlatformUser?
     let server_time: Double?
     let expires_at: Double?
+    let license_kind: String?
+    let content_policy: String?
+    let content_scope: String?
+    let hasContentContract: Bool
 
-    var canChat: Bool { mode == "telegram" && state == "ready" && user?.account_id != nil }
-    var canActivate: Bool { mode == "telegram" && state == "unassigned" && user?.account_id == nil }
+    private enum CodingKeys: String, CodingKey {
+        case token, state, mode, detail, user, server_time, expires_at
+        case license_kind, content_policy, content_scope
+    }
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        token = try values.decodeIfPresent(String.self, forKey: .token)
+        state = try values.decode(String.self, forKey: .state)
+        mode = try values.decodeIfPresent(String.self, forKey: .mode)
+        detail = try values.decodeIfPresent(String.self, forKey: .detail)
+        user = try values.decodeIfPresent(PlatformUser.self, forKey: .user)
+        server_time = try values.decodeIfPresent(Double.self, forKey: .server_time)
+        expires_at = try values.decodeIfPresent(Double.self, forKey: .expires_at)
+        // Missing and malformed metadata must become a denied state, not an old ready state.
+        func field(_ key: CodingKeys) -> (String?, Bool) {
+            guard values.contains(key) else { return (nil, false) }
+            if (try? values.decodeNil(forKey: key)) == true { return (nil, true) }
+            guard let value = try? values.decode(String.self, forKey: key) else { return (nil, false) }
+            return (value, true)
+        }
+        let kind = field(.license_kind), policy = field(.content_policy), scope = field(.content_scope)
+        license_kind = kind.0; content_policy = policy.0; content_scope = scope.0
+        hasContentContract = kind.1 && policy.1 && scope.1
+    }
+
+    var licenseKind: LicenseKind? {
+        guard hasContentContract, let raw = license_kind, let kind = LicenseKind(rawValue: raw),
+              content_policy == (kind == .exclusive ? "telegram_full" : "since_activation"),
+              let scope = content_scope, !scope.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return kind
+    }
+    var contentIdentity: ContentIdentity? {
+        guard mode == "telegram", state == "ready", let user = user, !user.id.isEmpty,
+              let account = user.account_id, !account.isEmpty, let kind = licenseKind,
+              let policy = content_policy, let scope = content_scope else { return nil }
+        return ContentIdentity(userID: user.id, accountID: account, kind: kind, policy: policy, scope: scope)
+    }
+    var hasReservedAccount: Bool {
+        guard let account = user?.reserved_account_id else { return false }
+        return !account.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+    var contentDescription: String {
+        switch licenseKind {
+        case .exclusive: return "专属卡显示 Telegram 账号原有的好友和会话。"
+        case .timed: return "时长卡仅显示本次激活后的新增记录，不导入激活前的旧内容。"
+        case nil: return "正在确认卡类型与数据范围。"
+        }
+    }
+
+    var canChat: Bool { contentIdentity != nil }
+    var canActivate: Bool {
+        mode == "telegram" && state == "unassigned" && user != nil && user?.account_id == nil &&
+        hasContentContract && license_kind == nil && content_policy == nil && content_scope == nil
+    }
     var waitingTitle: String {
         if mode != "telegram" || state == "unconfigured" { return "等待服务器配置" }
-        if canActivate { return "激活使用权限" }
+        if canActivate { return hasReservedAccount ? "专属账号已保留" : "激活使用权限" }
+        if state == "policy_pending" { return "正在准备数据范围" }
+        if !hasContentContract || (state == "ready" && !canChat) { return "等待账号确认" }
         return "等待账号就绪"
     }
     var waitingDetail: String {
         if mode != "telegram" || state == "unconfigured" {
             return "服务器尚未启用真实 Telegram 服务，请等待管理员完成后台配置后刷新。"
         }
-        if canActivate { return "输入管理员提供的激活码，成功后会为你分配可用账号。" }
+        if canActivate { return hasReservedAccount ? "专属账号归属仍为你保留，请在设置中绑定有效卡密恢复使用。" : "请在设置中绑定卡密，开通后按卡类型使用相应的数据范围。" }
+        if state == "policy_pending" { return "服务器正在准备当前卡密的数据范围，完成后即可使用，请稍后刷新。" }
+        if !hasContentContract || (state == "ready" && !canChat) { return "服务器尚未确认当前卡密的数据范围，请联系管理员更新服务后刷新。" }
         return detail ?? "账号尚未准备完成，请等待管理员处理后刷新。"
     }
 }
@@ -78,6 +147,14 @@ struct Message: Decodable, Identifiable {
     let status: String?
 }
 struct ChatsReply: Decodable { let chats: [Chat] }
+struct Contact: Decodable, Identifiable {
+    let id: String
+    let display_name: String
+    let username: String?
+}
+struct ContactsReply: Decodable { let contacts: [Contact] }
+struct ContactAddReply: Decodable { let contact: Contact }
+struct ContactChatReply: Decodable { let chat: Chat }
 struct MessagesReply: Decodable { let messages: [Message]; let has_more: Bool }
 struct OKReply: Decodable { let ok: Bool? }
 struct RegisterReply: Decodable { let user: PlatformUser }

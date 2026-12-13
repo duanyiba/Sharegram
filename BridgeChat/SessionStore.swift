@@ -13,6 +13,11 @@ import SwiftUI
     @Published var hasMore = false
     @Published var loadingChats = false
     @Published var loadingMessages = false
+    @Published var contacts: [Contact] = []
+    @Published var loadingContacts = false
+    @Published var contactsErrorMessage: String?
+    @Published var openingContactID: String?
+    @Published var addingContact = false
     @Published var installURL: URL?
     @Published var updateDescription = ""
     private var api: APIClient?
@@ -32,6 +37,19 @@ import SwiftUI
     private var chatsRequest: UUID?
     private var messagesRequest: UUID?
     private var chatSelection = UUID()
+    private var contactsRequest: UUID?
+    private var contactOpeningRequest: UUID?
+    private var contactAddingRequest: UUID?
+    private var busyOperation: UUID?
+
+    private func startBusy() -> UUID {
+        let operation = UUID(); busyOperation = operation; busy = true
+        return operation
+    }
+    private func finishBusy(_ operation: UUID) {
+        guard busyOperation == operation else { return }
+        busyOperation = nil; busy = false
+    }
 
     init() {
         // Retire the former editable address without ever reading or using it.
@@ -43,6 +61,9 @@ import SwiftUI
         poller?.cancel()
         if !active {
             epoch += 1
+            chatSelection = UUID(); busyOperation = nil; busy = false
+            pendingText = nil; pendingID = nil; pendingChatID = nil
+            clearContactContent()
             if let selected = chat { resumeChatID = selected.id }
             // Remove private content before a background/app-switcher snapshot.
             chats = []; messages = []; chat = nil; visibleIDs = []; sentReadIDs = []
@@ -80,8 +101,8 @@ import SwiftUI
               (12...128).contains(password.count) else {
             errorMessage = "用户名须为 3–32 位英文字母、数字或下划线，密码须为 12–128 位。"; return
         }
-        busy = true; errorMessage = nil
-        defer { busy = false }
+        let operation = startBusy(); errorMessage = nil
+        defer { finishBusy(operation) }
         let requestEpoch = epoch
         var candidateClient: APIClient?
         var acceptedClient = false
@@ -104,7 +125,7 @@ import SwiftUI
 
     func activate(_ key: String) async {
         guard !busy, auth?.canActivate == true else { return }
-        busy = true; defer { busy = false }
+        let operation = startBusy(); defer { finishBusy(operation) }
         let requestEpoch = epoch
         do {
             let reply: AuthReply = try await authorized("v1/licenses/activate", method: "POST", body: ["key": key.trimmingCharacters(in: .whitespacesAndNewlines)])
@@ -115,7 +136,7 @@ import SwiftUI
 
     func refreshStatus() async {
         guard !busy, token != nil else { return }
-        busy = true; defer { busy = false }
+        let operation = startBusy(); defer { finishBusy(operation) }
         let requestEpoch = epoch
         do {
             let reply: AuthReply = try await authorized("v1/auth")
@@ -126,13 +147,19 @@ import SwiftUI
 
     private func applyAuth(_ reply: AuthReply) {
         guard token != nil else { return }
-        let assignmentChanged = auth != nil && (auth?.user?.id != reply.user?.id || auth?.user?.account_id != reply.user?.account_id)
+        let assignmentChanged = auth != nil && (
+            auth?.user?.id != reply.user?.id || auth?.user?.account_id != reply.user?.account_id ||
+            auth?.license_kind != reply.license_kind || auth?.content_policy != reply.content_policy ||
+            auth?.content_scope != reply.content_scope || auth?.hasContentContract != reply.hasContentContract)
         if assignmentChanged {
             epoch += 1; resumeChatID = nil
+            chatSelection = UUID(); busyOperation = nil; busy = false
+            clearContactContent()
             chats = []; messages = []; chat = nil; hasMore = false
             chatsRequest = nil; messagesRequest = nil; loadingChats = false; loadingMessages = false
             visibleIDs = []; sentReadIDs = []
             pendingText = nil; pendingID = nil; pendingChatID = nil
+            errorMessage = nil; installURL = nil; updateDescription = ""
         }
         auth = reply
         if reply.user?.account_id != nil, reply.state != "unassigned",
@@ -151,6 +178,8 @@ import SwiftUI
         let nextPhase: Phase = reply.canChat ? .ready : .waiting
         if nextPhase != .ready {
             if phase == .ready { epoch += 1 }
+            chatSelection = UUID(); busyOperation = nil; busy = false
+            clearContactContent()
             chats = []; messages = []; chat = nil; hasMore = false
             visibleIDs = []; sentReadIDs = []
             pendingText = nil; pendingID = nil; pendingChatID = nil
@@ -166,6 +195,7 @@ import SwiftUI
         if isExpired() { expire(); throw CancellationError() }
         guard let api = api, let token = token else { throw CancellationError() }
         let chatRequest = path == "v1/chats" || path.hasPrefix("v1/chats/")
+            || path == "v1/contacts" || path.hasPrefix("v1/contacts/")
         if chatRequest && (phase != .ready || auth?.canChat != true) { throw CancellationError() }
         let requestEpoch = epoch
         do {
@@ -219,6 +249,77 @@ import SwiftUI
         }
         catch { if requestEpoch == epoch && chat?.id == selectedID { present(error) } }
     }
+    func refreshContacts() async {
+        guard foreground, phase == .ready, auth?.canChat == true, !loadingContacts else { return }
+        let requestID = UUID(), requestEpoch = epoch
+        contactsRequest = requestID; loadingContacts = true; contactsErrorMessage = nil
+        defer { if contactsRequest == requestID { contactsRequest = nil; loadingContacts = false } }
+        do {
+            let result: ContactsReply = try await authorized("v1/contacts")
+            guard contactsRequest == requestID else { return }
+            contacts = result.contacts
+        } catch {
+            guard requestEpoch == epoch, contactsRequest == requestID, foreground,
+                  !(error is CancellationError), (error as? URLError)?.code != .cancelled else { return }
+            contactsErrorMessage = (error as? APIError)?.status == 404
+                ? "服务器尚未支持好友功能，请联系管理员更新服务端。" : error.localizedDescription
+        }
+    }
+    func openContact(_ contact: Contact) async {
+        guard foreground, phase == .ready, auth?.canChat == true, openingContactID == nil,
+              contacts.contains(where: { $0.id == contact.id }),
+              contact.id.range(of: "^[1-9][0-9]{0,15}$", options: .regularExpression) != nil else { return }
+        let requestID = UUID(), requestEpoch = epoch, selection = chatSelection
+        contactOpeningRequest = requestID; openingContactID = contact.id; contactsErrorMessage = nil
+        defer { if contactOpeningRequest == requestID { cancelContactOpening() } }
+        do {
+            let result: ContactChatReply = try await authorized("v1/contacts/" + contact.id + "/chat", method: "POST", body: [:])
+            guard contactOpeningRequest == requestID, requestEpoch == epoch, selection == chatSelection else { return }
+            _ = try chatPath(result.chat.id)
+            open(result.chat)
+        } catch {
+            guard requestEpoch == epoch, contactOpeningRequest == requestID, selection == chatSelection, foreground,
+                  !(error is CancellationError), (error as? URLError)?.code != .cancelled else { return }
+            contactsErrorMessage = error.localizedDescription
+        }
+    }
+    func cancelContactOpening() {
+        contactOpeningRequest = nil; openingContactID = nil
+    }
+    func addContact(_ input: String) async -> Bool {
+        guard foreground, phase == .ready, let identity = auth?.contentIdentity, !addingContact else { return false }
+        var username = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        if username.hasPrefix("@") { username.removeFirst() }
+        guard username.range(of: "^[A-Za-z][A-Za-z0-9_]{0,31}$", options: .regularExpression) != nil else {
+            contactsErrorMessage = "用户名须为 1–32 位英文字母、数字或下划线，并以字母开头。"
+            return false
+        }
+        let requestID = UUID(), requestEpoch = epoch
+        contactAddingRequest = requestID; addingContact = true; contactsErrorMessage = nil
+        defer { if contactAddingRequest == requestID { cancelContactAdding() } }
+        do {
+            let result: ContactAddReply = try await authorized("v1/contacts", method: "POST", body: ["username": username])
+            guard contactAddingRequest == requestID, requestEpoch == epoch, auth?.contentIdentity == identity else { return false }
+            // Supersede an older list so it cannot erase the just-added contact.
+            contactsRequest = nil; loadingContacts = false
+            contacts.removeAll { $0.id == result.contact.id }; contacts.append(result.contact)
+            await refreshContacts()
+            return contactAddingRequest == requestID && requestEpoch == epoch && auth?.contentIdentity == identity && foreground
+        } catch {
+            guard contactAddingRequest == requestID, requestEpoch == epoch, auth?.contentIdentity == identity, foreground,
+                  !(error is CancellationError), (error as? URLError)?.code != .cancelled else { return false }
+            contactsErrorMessage = error.localizedDescription
+            return false
+        }
+    }
+    func cancelContactAdding() {
+        contactAddingRequest = nil; addingContact = false
+    }
+    private func clearContactContent() {
+        contacts = []; loadingContacts = false; contactsRequest = nil; contactsErrorMessage = nil
+        cancelContactOpening()
+        cancelContactAdding()
+    }
     private func present(_ error: Error) {
         guard foreground, !(error is CancellationError), (error as? URLError)?.code != .cancelled else { return }
         errorMessage = error.localizedDescription
@@ -260,7 +361,7 @@ import SwiftUI
     func send(_ text: String) async -> Bool {
         guard !busy, phase == .ready, auth?.canChat == true, let selected = chat, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               text.utf16.count <= 4096 else { return false }
-        busy = true; defer { busy = false }
+        let operation = startBusy(); defer { finishBusy(operation) }
         let requestEpoch = epoch
         let selection = chatSelection
         if pendingText != text || pendingChatID != selected.id || pendingID == nil {
@@ -298,6 +399,8 @@ import SwiftUI
     }
     private func signOutLocal() {
         epoch += 1; TokenVault.clear(); token = nil; api?.cancel(); api = nil
+        chatSelection = UUID(); busyOperation = nil; busy = false
+        clearContactContent()
         expiryTask?.cancel(); expiryTask = nil
         deadline = nil; auth = nil; chats = []; messages = []; chat = nil
         visibleIDs = []; sentReadIDs = []; pendingID = nil; pendingText = nil; pendingChatID = nil
