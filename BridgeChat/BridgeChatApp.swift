@@ -1582,24 +1582,32 @@ struct AccountScreen: View {
     }
     var body: some View {
         List {
-            if expiry != nil || store.auth?.user?.account_id != nil || store.auth?.hasReservedAccount == true {
-                Section {
-                    if let expiry = expiry {
-                        settingsValue("有效期至", symbol: "clock", value: Date(timeIntervalSince1970: expiry).formatted(date: .abbreviated, time: .shortened))
-                        TimelineView(.periodic(from: .now, by: 1)) { _ in
-                            settingsValue("剩余时间", symbol: "hourglass", value: remainingText(store.remainingLicenseSeconds ?? max(0, expiry - Date().timeIntervalSince1970)))
-                        }
+            Section {
+                if let username = store.auth?.user?.username, !username.isEmpty {
+                    HStack(spacing: 16) {
+                        Avatar(title: username, size: 64)
+                        Text(username)
+                            .font(.title3.bold())
+                            .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityIdentifier("settings.username")
                     }
-                    if let kind = store.auth?.licenseKind, store.auth?.user?.account_id != nil {
-                        settingsValue("卡类型", symbol: "key", value: kind == .exclusive ? "专属卡" : "时长卡")
-                        Text(store.auth?.contentDescription ?? "").font(.footnote).foregroundColor(.secondary)
+                    .padding(.vertical, 9)
+                }
+                if let expiry = expiry {
+                    settingsValue("有效期至", symbol: "clock", value: Date(timeIntervalSince1970: expiry).formatted(date: .abbreviated, time: .shortened))
+                    TimelineView(.periodic(from: .now, by: 1)) { _ in
+                        settingsValue("剩余时间", symbol: "hourglass", value: remainingText(store.remainingLicenseSeconds ?? max(0, expiry - Date().timeIntervalSince1970)))
                     }
-                    if store.auth?.hasReservedAccount == true {
-                        settingsValue("专属账号归属", symbol: "person.crop.circle.badge.checkmark", value: "已保留")
-                        Text("到期后保留专属账号归属，绑定有效卡密可恢复使用；管理员显式转换账号成功后可解除该归属。")
-                            .font(.footnote).foregroundColor(.secondary)
-                    }
-                } header: { Text("卡密状态") }
+                }
+                if let kind = store.auth?.licenseKind, store.auth?.user?.account_id != nil {
+                    settingsValue("卡类型", symbol: "key", value: kind == .exclusive ? "专属卡" : "时长卡")
+                    Text(store.auth?.contentDescription ?? "").font(.footnote).foregroundColor(.secondary)
+                }
+                if store.auth?.hasReservedAccount == true {
+                    settingsValue("专属账号归属", symbol: "person.crop.circle.badge.checkmark", value: "已保留")
+                    Text("到期后保留专属账号归属，绑定有效卡密可恢复使用；管理员显式转换账号成功后可解除该归属。")
+                        .font(.footnote).foregroundColor(.secondary)
+                }
             }
             if store.auth?.canRenewTimedLicense == true {
                 Section {
@@ -1646,7 +1654,7 @@ struct AccountScreen: View {
                 } header: { Text("服务状态") }
             }
             Section {
-                settingsValue("当前版本", symbol: "app.badge", value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.6.1")
+                settingsValue("当前版本", symbol: "app.badge", value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.6.2")
                 Button {
                     checkingUpdate = true
                     Task { await store.checkUpdate(); checkingUpdate = false }
