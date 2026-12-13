@@ -313,7 +313,7 @@ struct ChatListScreen: View {
         if unreadOnly { return "当前会话没有未读消息。" }
         if store.errorMessage != nil { return "检查网络后重试，已有账号状态会保留。" }
         return store.auth?.licenseKind == .timed
-            ? "当前使用范围内的新会话会显示在这里，不导入此前旧内容。"
+            ? "先在好友中添加本期新好友，并主动发送首条消息。这里只显示你主动发起的本期私聊。"
             : "此专属账号原有的 Telegram 会话会显示在这里，下拉可以刷新。"
     }
     private func filter(_ title: String, active: Bool, action: @escaping () -> Void) -> some View {
@@ -457,7 +457,7 @@ struct ContactsScreen: View {
                 Text(!query.isEmpty ? "没有找到好友" : contactError != nil ? "暂时无法加载好友" : "暂无好友")
                     .font(.title3.weight(.semibold))
                 Text(!query.isEmpty ? "试试其他姓名或用户名。" : contactError != nil ? "检查网络后重新同步。" : store.auth?.licenseKind == .timed
-                     ? "当前使用范围内新增的好友会显示在这里，不导入此前旧内容。"
+                     ? "添加本期新好友后，请主动发送首条消息开启私聊。原有联系人和其他账号不会显示在这里。"
                      : "此专属账号原有的 Telegram 联系人会显示在这里，下拉可以刷新。")
                     .font(.subheadline).foregroundColor(.secondary).multilineTextAlignment(.center)
                 if !query.isEmpty {
@@ -488,7 +488,7 @@ private struct AddContactScreen: View {
                     Text("可以输入 @ 开头的用户名。添加后，此人会成为当前 Telegram 账号的联系人；不会自动发送消息。")
                         .font(.footnote).foregroundColor(.secondary)
                     if store.auth?.licenseKind == .timed {
-                        Text("时长卡仅显示当前使用范围内的新记录，不导入此前旧内容；添加好友不会导入旧消息。")
+                        Text("时长卡仅能添加本期尚未存在的个人账号。添加后请主动发送首条消息开启私聊，不会导入旧消息。")
                             .font(.footnote).foregroundColor(.secondary)
                     }
                 } header: { Text("按用户名添加") }
@@ -694,7 +694,7 @@ struct ChatScreen: View {
                 Image(systemName: store.errorMessage == nil ? "bubble.left" : "wifi.exclamationmark").font(.system(size: 34, weight: .light)).foregroundColor(ChatTheme.accent)
                 Text(store.errorMessage == nil ? "还没有文字消息" : "消息暂时无法加载").font(.headline)
                 if store.errorMessage == nil && store.auth?.licenseKind == .timed {
-                    Text("这里只显示当前使用范围内的新消息，不导入此前旧内容。").font(.subheadline).foregroundColor(.secondary)
+                    Text("请主动发送首条消息开启本期私聊，不会导入此前旧内容。").font(.subheadline).foregroundColor(.secondary)
                         .multilineTextAlignment(.center)
                 }
                 if store.errorMessage != nil { Button("重新加载") { Task { await store.refreshCurrentChat() } }.frame(minHeight: 44) }
@@ -833,7 +833,9 @@ struct AccountScreen: View {
     @State private var confirmLogout = false
     @State private var checkingUpdate = false
     @State private var key = ""
+    @State private var renewalKey = ""
     @FocusState private var keyFocused: Bool
+    @FocusState private var renewalFocused: Bool
     private var expiry: Double? {
         guard store.auth?.user?.account_id != nil else { return nil }
         return store.auth?.expires_at ?? store.auth?.user?.license_expires_at
@@ -850,6 +852,9 @@ struct AccountScreen: View {
                 }.padding(.vertical, 9)
                 if let expiry = expiry {
                     settingsValue("有效期至", symbol: "clock", value: Date(timeIntervalSince1970: expiry).formatted(date: .abbreviated, time: .shortened))
+                    TimelineView(.periodic(from: .now, by: 1)) { _ in
+                        settingsValue("剩余时间", symbol: "hourglass", value: remainingText(store.remainingLicenseSeconds ?? max(0, expiry - Date().timeIntervalSince1970)))
+                    }
                 }
                 if let kind = store.auth?.licenseKind, store.auth?.user?.account_id != nil {
                     settingsValue("卡类型", symbol: "key", value: kind == .exclusive ? "专属卡" : "时长卡")
@@ -861,6 +866,27 @@ struct AccountScreen: View {
                         .font(.footnote).foregroundColor(.secondary)
                 }
             } header: { Text("账号") }
+            if store.auth?.canRenewTimedLicense == true {
+                Section {
+                    Text("输入一张未使用的时长卡，将时长累加到原到期时间；当前账号、好友和消息保持不变。")
+                        .font(.subheadline).foregroundColor(.secondary)
+                    SecureField("输入新的时长卡", text: $renewalKey)
+                        .textInputAutocapitalization(.never).disableAutocorrection(true)
+                        .focused($renewalFocused).submitLabel(.go).onSubmit(renew).frame(minHeight: 44)
+                        .accessibilityIdentifier("settings.renewalCode")
+                    Button(action: renew) {
+                        HStack(spacing: 8) {
+                            if store.renewingLicense { ProgressView() }
+                            Text("累加时长并续期")
+                        }.frame(maxWidth: .infinity, minHeight: 40)
+                    }.disabled(renewalKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.renewingLicense || store.busy)
+                        .accessibilityIdentifier("settings.renew")
+                    if let notice = store.renewalMessage { Text(notice).font(.footnote).foregroundColor(.secondary) }
+                    Button("刷新有效期") { renewalKey = ""; renewalFocused = false; Task { await store.refreshStatus() } }
+                        .disabled(store.busy || store.renewingLicense).frame(minHeight: 36)
+                } header: { Text("时长卡续期") }
+                  footer: { Text("仅限有效期内续期。到期将退出并清除本机数据；服务器尽量删除双方的本期私聊消息，不允许双向删除时仅删除我方，并从我方账号移除本期新增好友。") }
+            }
             if store.auth?.canActivate == true {
                 Section {
                     Text(store.auth?.hasReservedAccount == true ? "绑定有效卡密，恢复保留账号的使用权。" : "绑定管理员提供的卡密后，按卡类型开通使用权限。")
@@ -875,7 +901,7 @@ struct AccountScreen: View {
                         }.frame(maxWidth: .infinity, minHeight: 40)
                     }.disabled(key.isEmpty || store.busy).accessibilityIdentifier("settings.activate")
                 } header: { Text("绑定卡密") }
-                  footer: { Text("绑定成功后开始计时；暂无可用账号时，卡密不会被消耗。") }
+                  footer: { Text("绑定成功后开始计时；暂无可用账号时，卡密不会被消耗。时长卡到期会退出并清除本机数据；服务器尽量删除双方本期私聊消息，双向删除不允许时仅删我方，并从我方账号移除本期新增好友。") }
             } else if store.auth?.canChat != true {
                 Section {
                     Label(store.auth?.waitingTitle ?? "正在确认账号状态", systemImage: "hourglass").font(.headline)
@@ -885,7 +911,7 @@ struct AccountScreen: View {
                 } header: { Text("服务状态") }
             }
             Section {
-                settingsValue("当前版本", symbol: "app.badge", value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.4.0")
+                settingsValue("当前版本", symbol: "app.badge", value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.4.1")
                 Button {
                     checkingUpdate = true
                     Task { await store.checkUpdate(); checkingUpdate = false }
@@ -929,6 +955,7 @@ struct AccountScreen: View {
         } message: { Text("本机聊天内容会被清除，下次需要重新登录。") }
         .onDisappear { clearPrivateInput() }
         .onChange(of: store.auth?.canActivate) { if $0 != true { key = ""; keyFocused = false } }
+        .onChange(of: store.auth?.contentIdentity) { _ in clearPrivateInput() }
         .onChange(of: scenePhase) { if $0 != .active { clearPrivateInput() } }
     }
     private func activate() {
@@ -936,7 +963,21 @@ struct AccountScreen: View {
         let submittedKey = key; key = ""; keyFocused = false
         Task { await store.activate(submittedKey) }
     }
-    private func clearPrivateInput() { key = ""; keyFocused = false; confirmInstall = false; pendingInstallURL = nil; confirmLogout = false }
+    private func renew() {
+        guard store.auth?.canRenewTimedLicense == true, !renewalKey.isEmpty, !store.busy, !store.renewingLicense else { return }
+        let submittedKey = renewalKey; renewalKey = ""; renewalFocused = false
+        Task { await store.renewLicense(submittedKey) }
+    }
+    private func remainingText(_ seconds: TimeInterval) -> String {
+        let total = Int(min(max(0, seconds.rounded(.up)), 315_360_000))
+        let time = String(format: "%02d:%02d:%02d", (total % 86_400) / 3600, (total % 3600) / 60, total % 60)
+        return total >= 86_400 ? "\(total / 86_400) 天 " + time : time
+    }
+    private func clearPrivateInput() {
+        key = ""; keyFocused = false; renewalKey = ""; renewalFocused = false
+        store.cancelLicenseRenewal()
+        confirmInstall = false; pendingInstallURL = nil; confirmLogout = false
+    }
     private func settingsValue(_ title: String, symbol: String, value: String) -> some View {
         HStack(spacing: 10) {
             SettingsIcon(symbol: symbol, color: ChatTheme.actionFill)

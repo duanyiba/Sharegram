@@ -18,6 +18,8 @@ import SwiftUI
     @Published var contactsErrorMessage: String?
     @Published var openingContactID: String?
     @Published var addingContact = false
+    @Published var renewingLicense = false
+    @Published var renewalMessage: String?
     @Published var installURL: URL?
     @Published var updateDescription = ""
     private var api: APIClient?
@@ -41,6 +43,14 @@ import SwiftUI
     private var contactOpeningRequest: UUID?
     private var contactAddingRequest: UUID?
     private var busyOperation: UUID?
+    private var renewalRequest: UUID?
+    private var expiryValidationRequest: UUID?
+    private var authorizationRevision = 0
+
+    var remainingLicenseSeconds: TimeInterval? {
+        guard auth?.user?.account_id != nil else { return nil }
+        return deadline.map { max(0, $0 - ProcessInfo.processInfo.systemUptime) }
+    }
 
     private func startBusy() -> UUID {
         let operation = UUID(); busyOperation = operation; busy = true
@@ -61,6 +71,8 @@ import SwiftUI
         poller?.cancel()
         if !active {
             epoch += 1
+            expiryTask?.cancel(); expiryTask = nil; expiryValidationRequest = nil
+            cancelLicenseRenewal()
             chatSelection = UUID(); busyOperation = nil; busy = false
             pendingText = nil; pendingID = nil; pendingChatID = nil
             clearContactContent()
@@ -71,7 +83,6 @@ import SwiftUI
             if token != nil { phase = .validating }
             return
         }
-        if isExpired() { expire(); return }
         poller = Task { [weak self] in
             guard let self = self else { return }
             if self.token == nil, let savedToken = TokenVault.load() {
@@ -79,7 +90,10 @@ import SwiftUI
                 catch { self.signOutLocal(); self.errorMessage = error.localizedDescription }
             }
             while !Task.isCancelled && self.foreground {
-                if self.isExpired() { self.expire(); return }
+                if self.isExpired() {
+                    await self.validateExpiry()
+                    if self.token == nil { return }
+                }
                 if self.token != nil {
                     do {
                         let reply: AuthReply = try await self.authorized("v1/auth")
@@ -145,14 +159,90 @@ import SwiftUI
         } catch { if requestEpoch == epoch { present(error) } }
     }
 
+    func renewLicense(_ input: String) async -> Bool {
+        let key = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard foreground, !busy, !renewingLicense, !key.isEmpty, !isExpired(),
+              auth?.canRenewTimedLicense == true, let identity = auth?.contentIdentity,
+              let previousExpiry = auth?.licenseExpiry, let requestToken = token else { return false }
+        let requestID = UUID(), requestEpoch = epoch, requestRevision = authorizationRevision
+        renewalRequest = requestID; renewingLicense = true; renewalMessage = nil; errorMessage = nil
+        defer { if renewalRequest == requestID { renewalRequest = nil; renewingLicense = false } }
+        do {
+            let reply: AuthReply = try await authorized("v1/licenses/renew", method: "POST", body: ["key": key])
+            guard renewalRequest == requestID, requestEpoch == epoch, token == requestToken,
+                  auth?.contentIdentity == identity, foreground else { return false }
+            guard reply.contentIdentity == identity, reply.canRenewTimedLicense,
+                  let expiry = reply.licenseExpiry, expiry > previousExpiry else {
+                signOutLocal()
+                errorMessage = "续期返回的账号或有效期无法确认，请重新登录核实。"
+                return false
+            }
+            applyAuth(reply)
+            guard token == requestToken, auth?.contentIdentity == identity, phase == .ready else { return false }
+            renewalMessage = "续期成功，有效期已从原到期时间累加。"
+            return true
+        } catch {
+            guard renewalRequest == requestID, requestEpoch == epoch, token == requestToken,
+                  auth?.contentIdentity == identity, foreground,
+                  !(error is CancellationError), (error as? URLError)?.code != .cancelled else { return false }
+            if let failure = error as? APIError,
+               ["RENEWAL_NOT_ACTIVE", "ASSIGNMENT_CHANGED", "USER_DISABLED"].contains(failure.code ?? ""),
+               requestRevision == authorizationRevision {
+                signOutLocal(); errorMessage = failure.message
+                return false
+            }
+            if error is URLError {
+                errorMessage = "续期请求未确认，请先刷新有效期再决定是否重试。"
+            } else {
+                errorMessage = (error as? APIError)?.status == 404
+                    ? "服务器尚未支持续期，请联系管理员更新服务端。" : error.localizedDescription
+            }
+            return false
+        }
+    }
+    func cancelLicenseRenewal() {
+        renewalRequest = nil; renewingLicense = false; renewalMessage = nil
+    }
+
+    private func validateExpiry() async {
+        guard foreground, isExpired(), expiryValidationRequest == nil,
+              let client = api, let requestToken = token else { return }
+        let requestID = UUID(), requestEpoch = epoch, revision = authorizationRevision
+        expiryValidationRequest = requestID
+        // Hide content while confirming whether another device extended this lease.
+        // No content request is permitted against the elapsed local deadline.
+        phase = .validating
+        defer { if expiryValidationRequest == requestID { expiryValidationRequest = nil } }
+        do {
+            let reply: AuthReply = try await client.request("v1/auth", token: requestToken)
+            guard expiryValidationRequest == requestID, requestEpoch == epoch,
+                  token == requestToken, foreground else { return }
+            if revision != authorizationRevision && !isExpired() { return }
+            guard reply.canChat, let expiry = reply.licenseExpiry, let now = reply.server_time,
+                  expiry.isFinite, now.isFinite, expiry > now else { expire(); return }
+            applyAuth(reply)
+        } catch {
+            guard expiryValidationRequest == requestID, requestEpoch == epoch,
+                  token == requestToken, foreground else { return }
+            if revision != authorizationRevision && !isExpired() { return }
+            expire()
+        }
+    }
+
     private func applyAuth(_ reply: AuthReply) {
         guard token != nil else { return }
+        // A delayed pre-renewal status reply must not roll this same lease backward.
+        if let identity = auth?.contentIdentity, identity == reply.contentIdentity,
+           let currentExpiry = auth?.licenseExpiry, let replyExpiry = reply.licenseExpiry,
+           replyExpiry < currentExpiry { return }
+        let previousExpiry = auth?.licenseExpiry
         let assignmentChanged = auth != nil && (
             auth?.user?.id != reply.user?.id || auth?.user?.account_id != reply.user?.account_id ||
             auth?.license_kind != reply.license_kind || auth?.content_policy != reply.content_policy ||
             auth?.content_scope != reply.content_scope || auth?.hasContentContract != reply.hasContentContract)
         if assignmentChanged {
             epoch += 1; resumeChatID = nil
+            cancelLicenseRenewal(); expiryValidationRequest = nil
             chatSelection = UUID(); busyOperation = nil; busy = false
             clearContactContent()
             chats = []; messages = []; chat = nil; hasMore = false
@@ -162,17 +252,22 @@ import SwiftUI
             errorMessage = nil; installURL = nil; updateDescription = ""
         }
         auth = reply
+        if assignmentChanged || (reply.licenseExpiry ?? 0) > (previousExpiry ?? 0) { authorizationRevision += 1 }
         if reply.user?.account_id != nil, reply.state != "unassigned",
            let expiry = reply.expires_at ?? reply.user?.license_expires_at, let serverTime = reply.server_time {
-            deadline = ProcessInfo.processInfo.systemUptime + max(0, expiry - serverTime)
+            let candidateDeadline = ProcessInfo.processInfo.systemUptime + max(0, expiry - serverTime)
+            if !assignmentChanged, previousExpiry == expiry, let currentDeadline = deadline {
+                // Replaying an older status sample cannot restart the same countdown.
+                deadline = min(currentDeadline, candidateDeadline)
+            } else { deadline = candidateDeadline }
             if isExpired() { expire(); return }
             expiryTask?.cancel()
-            let remaining = max(0, expiry - serverTime)
+            let remaining = max(0, (deadline ?? candidateDeadline) - ProcessInfo.processInfo.systemUptime)
             expiryTask = Task { [weak self] in
                 do { try await Task.sleep(nanoseconds: UInt64(min(remaining, 31_536_000 * 10) * 1_000_000_000)) }
                 catch { return }
                 guard let self = self else { return }
-                if self.isExpired() { self.expire() }
+                if self.isExpired() { await self.validateExpiry() }
             }
         } else { deadline = nil; expiryTask?.cancel(); expiryTask = nil }
         let nextPhase: Phase = reply.canChat ? .ready : .waiting
@@ -180,6 +275,7 @@ import SwiftUI
             if phase == .ready { epoch += 1 }
             chatSelection = UUID(); busyOperation = nil; busy = false
             clearContactContent()
+            cancelLicenseRenewal()
             chats = []; messages = []; chat = nil; hasMore = false
             visibleIDs = []; sentReadIDs = []
             pendingText = nil; pendingID = nil; pendingChatID = nil
@@ -192,22 +288,25 @@ import SwiftUI
     private func expire() { signOutLocal(); errorMessage = "激活有效期已结束，已退出并清除本机聊天数据。请重新登录并激活。" }
 
     private func authorized<T: Decodable>(_ path: String, method: String = "GET", body: [String: Any]? = nil) async throws -> T {
-        if isExpired() { expire(); throw CancellationError() }
-        guard let api = api, let token = token else { throw CancellationError() }
+        let authorityRequest = path == "v1/auth" || path == "v1/licenses/renew"
+        if isExpired() && !authorityRequest { await validateExpiry(); throw CancellationError() }
+        guard let api = api, let requestToken = token else { throw CancellationError() }
         let chatRequest = path == "v1/chats" || path.hasPrefix("v1/chats/")
             || path == "v1/contacts" || path.hasPrefix("v1/contacts/")
         if chatRequest && (phase != .ready || auth?.canChat != true) { throw CancellationError() }
-        let requestEpoch = epoch
+        let requestEpoch = epoch, revision = authorizationRevision
         do {
-            let result: T = try await api.request(path, method: method, body: body, token: token)
-            guard requestEpoch == epoch, foreground, !isExpired() else {
-                if isExpired() { expire() }
+            let result: T = try await api.request(path, method: method, body: body, token: requestToken)
+            guard requestEpoch == epoch, token == requestToken, foreground, authorityRequest || !isExpired() else {
                 throw CancellationError()
             }
             if chatRequest && (phase != .ready || auth?.canChat != true) { throw CancellationError() }
             return result
         } catch let error as APIError {
-            if error.status == 401 && requestEpoch == epoch { signOutLocal() }
+            if error.status == 401 {
+                guard requestEpoch == epoch, token == requestToken, revision == authorizationRevision else { throw CancellationError() }
+                signOutLocal()
+            }
             throw error
         }
     }
@@ -399,6 +498,7 @@ import SwiftUI
     }
     private func signOutLocal() {
         epoch += 1; TokenVault.clear(); token = nil; api?.cancel(); api = nil
+        authorizationRevision += 1; expiryValidationRequest = nil; cancelLicenseRenewal()
         chatSelection = UUID(); busyOperation = nil; busy = false
         clearContactContent()
         expiryTask?.cancel(); expiryTask = nil

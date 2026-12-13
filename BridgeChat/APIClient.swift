@@ -88,7 +88,7 @@ struct AuthReply: Decodable {
 
     var licenseKind: LicenseKind? {
         guard hasContentContract, let raw = license_kind, let kind = LicenseKind(rawValue: raw),
-              content_policy == (kind == .exclusive ? "telegram_full" : "since_activation"),
+              content_policy == (kind == .exclusive ? "telegram_full" : "explicit_contacts_v1"),
               let scope = content_scope, !scope.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
         return kind
     }
@@ -105,12 +105,18 @@ struct AuthReply: Decodable {
     var contentDescription: String {
         switch licenseKind {
         case .exclusive: return "专属卡显示 Telegram 账号原有的好友和会话。"
-        case .timed: return "时长卡仅显示当前使用范围内的新记录，不导入此前旧内容。"
+        case .timed: return "时长卡仅显示本人本期添加好友并主动发起的私聊，不显示此前旧内容或其他会话。"
         case nil: return "正在确认卡类型与数据范围。"
         }
     }
 
     var canChat: Bool { contentIdentity != nil }
+    var licenseExpiry: Double? { expires_at ?? user?.license_expires_at }
+    var canRenewTimedLicense: Bool {
+        guard canChat, licenseKind == .timed, let expiry = licenseExpiry, let now = server_time,
+              expiry.isFinite, now.isFinite else { return false }
+        return expiry > now
+    }
     var canActivate: Bool {
         mode == "telegram" && state == "unassigned" && user != nil && user?.account_id == nil &&
         hasContentContract && license_kind == nil && content_policy == nil && content_scope == nil
@@ -171,6 +177,10 @@ struct ErrorEnvelope: Decodable {
 struct APIError: LocalizedError {
     let status: Int
     let message: String
+    let code: String?
+    init(status: Int, message: String, code: String? = nil) {
+        self.status = status; self.message = message; self.code = code
+    }
     var errorDescription: String? { message }
 }
 
@@ -233,7 +243,7 @@ final class APIClient: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
         guard let http = response as? HTTPURLResponse else { throw APIError(status: 0, message: "服务器响应无效。") }
         guard (200..<300).contains(http.statusCode) else {
             let detail = try? JSONDecoder().decode(ErrorEnvelope.self, from: data)
-            throw APIError(status: http.statusCode, message: detail?.error.message ?? "服务器请求失败（\(http.statusCode)）。")
+            throw APIError(status: http.statusCode, message: detail?.error.message ?? "服务器请求失败（\(http.statusCode)）。", code: detail?.error.code)
         }
         guard data.count <= 2 * 1024 * 1024 else { throw APIError(status: 0, message: "服务器响应过大。") }
         return try JSONDecoder().decode(T.self, from: data)

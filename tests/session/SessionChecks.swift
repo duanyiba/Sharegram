@@ -20,6 +20,20 @@ import Foundation
     static var contentPolicy = "telegram_full"
     static var contentScope = "scope-initial"
     static var shortExpiry = false
+    static var shortExpiryDeadline: Double?
+    static var fixedExpiry: Double?
+    static var sessionToken = "isolated-session"
+    static var holdNextAuth = false
+    static var heldAuth: CheckedContinuation<Data, Error>?
+    static var heldAuthData: Data?
+    static var holdNextRenewal = false
+    static var heldRenewal: CheckedContinuation<Data, Error>?
+    static var heldRenewalData: Data?
+    static var failRenewal = false
+    static var renewalFailureCode = "LICENSE_USED"
+    static var renewalKeys: [String] = []
+    static var renewalTokens: [String] = []
+    static var renewReplyScope: String?
     static var failChats = false
     static var holdNextChats = false
     static var heldChats: CheckedContinuation<Data, Error>?
@@ -48,8 +62,9 @@ import Foundation
     static var sent: Data { json(["id":"102", "chat_id":"10", "text":"Test send", "outgoing":true, "date":2, "status":"sent"]) }
     static var authData: Data {
         let now = Date().timeIntervalSince1970
-        let expiry: Any = account == nil ? NSNull() : now + (shortExpiry ? 0.1 : 3600)
-        var value: [String: Any] = ["token":"isolated-session", "state":state, "mode":mode, "server_time":now, "expires_at":expiry,
+        if shortExpiry && shortExpiryDeadline == nil { shortExpiryDeadline = now + 0.1 }
+        let expiry: Any = account == nil ? NSNull() : fixedExpiry ?? (shortExpiry ? shortExpiryDeadline! : now + 3600)
+        var value: [String: Any] = ["token":sessionToken, "state":state, "mode":mode, "server_time":now, "expires_at":expiry,
                      "user":["id":"isolated-user", "username":"tester", "account_id":account.map { $0 as Any } ?? NSNull(), "license_expires_at":expiry,
                              "reserved_account_id":reservedAccount.map { $0 as Any } ?? NSNull()]]
         if includePolicy {
@@ -63,11 +78,27 @@ import Foundation
     func request<T: Decodable>(_ path: String, method: String = "GET", body: [String: Any]? = nil, token: String? = nil) async throws -> T {
         Self.paths.append(path)
         let data: Data
-        if path == "v1/users/login" || path == "v1/auth" {
+        if path == "v1/auth" && Self.holdNextAuth {
+            Self.holdNextAuth = false; Self.heldAuthData = Self.authData
+            data = try await withCheckedThrowingContinuation { Self.heldAuth = $0 }
+        } else if path == "v1/users/login" || path == "v1/auth" {
             data = Self.authData
         } else if path == "v1/licenses/activate" {
             Self.account = Self.reservedAccount ?? "test-account"; Self.state = "ready"
             data = Self.authData
+        } else if path == "v1/licenses/renew" {
+            precondition(method == "POST" && body?.count == 1 && body?["key"] is String)
+            Self.renewalKeys.append(body?["key"] as! String); Self.renewalTokens.append(token ?? "")
+            if Self.failRenewal { throw APIError(status: 400, message: "续期卡密或当前授权不可用。", code: Self.renewalFailureCode) }
+            Self.fixedExpiry = (Self.fixedExpiry ?? Date().timeIntervalSince1970 + 3600) + 600
+            var reply = try JSONSerialization.jsonObject(with: Self.authData) as! [String: Any]
+            reply.removeValue(forKey: "token")
+            if let scope = Self.renewReplyScope { reply["content_scope"] = scope }
+            let renewal = Self.json(reply)
+            if Self.holdNextRenewal {
+                Self.holdNextRenewal = false; Self.heldRenewalData = renewal
+                data = try await withCheckedThrowingContinuation { Self.heldRenewal = $0 }
+            } else { data = renewal }
         } else if path == "v1/chats" {
             if Self.failChats { throw URLError(.notConnectedToInternet) }
             if Self.holdNextChats {
@@ -295,7 +326,7 @@ import Foundation
         let priorSend = Task { await store.send("scope-bound-text") }
         await eventually("scope pending send") { APIClient.heldSend != nil }
         let originalSendID = APIClient.sendRequestIDs.last
-        APIClient.licenseKind = "timed"; APIClient.contentPolicy = "since_activation"; APIClient.contentScope = "timed-scope-1"
+        APIClient.licenseKind = "timed"; APIClient.contentPolicy = "explicit_contacts_v1"; APIClient.contentScope = "timed-scope-1"
         store.foregroundChanged(true)
         await eventually("scope authorization change") { store.auth?.content_scope == "timed-scope-1" && store.phase == .ready }
         check(store.chat == nil && store.messages.isEmpty && store.contacts.isEmpty && !store.busy,
@@ -377,7 +408,7 @@ import Foundation
         await store.refreshStatus()
         check(store.phase == .waiting && store.auth?.hasContentContract == false && store.contacts.isEmpty,
               "legacy ready response cannot reopen content")
-        APIClient.includePolicy = true; APIClient.contentPolicy = "since_activation"; APIClient.state = "policy_pending"
+        APIClient.includePolicy = true; APIClient.contentPolicy = "explicit_contacts_v1"; APIClient.state = "policy_pending"
         await store.refreshStatus()
         check(store.phase == .waiting && store.auth?.waitingTitle == "正在准备数据范围", "unprepared activation baseline remains waiting")
         APIClient.account = nil; APIClient.reservedAccount = "owned-account"; APIClient.state = "unassigned"
@@ -387,8 +418,175 @@ import Foundation
         APIClient.licenseKind = "exclusive"; APIClient.contentPolicy = "telegram_full"; APIClient.contentScope = "renewed-exclusive"
         await store.activate("renewal-license")
         check(store.phase == .ready && store.auth?.licenseKind == .exclusive, "renewal establishes a newly verified content scope")
+        APIClient.licenseKind = "timed"; APIClient.contentPolicy = "explicit_contacts_v1"; APIClient.contentScope = "renewal-scope"
+        APIClient.fixedExpiry = Date().timeIntervalSince1970 + 120
+        await store.refreshStatus(); await store.refreshContacts()
+        store.open(chat)
+        await eventually("renewal message setup") { !store.loadingMessages && !store.messages.isEmpty }
+        let renewalIdentity = store.auth?.contentIdentity
+        let firstExpiry = store.auth!.licenseExpiry!
+        let firstRemaining = store.remainingLicenseSeconds!
+        let firstToken = TokenVault.value
+        check(store.auth?.canRenewTimedLicense == true, "active explicit-contact timed lease exposes renewal")
+        let renewed = await store.renewLicense("  unused-timed-key  ")
+        check(renewed && store.auth?.licenseExpiry == firstExpiry + 600 && APIClient.renewalKeys.last == "unused-timed-key" && APIClient.renewalTokens.last == firstToken,
+              "renewal submits one trimmed key with current token and adds to original expiry")
+        check(store.auth?.contentIdentity == renewalIdentity && store.chat?.id == "10" && store.messages.count == 1 && store.contacts.count == 1 && TokenVault.value == firstToken,
+              "successful renewal preserves account scope token friends and open history")
+        check((store.remainingLicenseSeconds ?? 0) > firstRemaining + 590 && store.renewalMessage != nil,
+              "renewal resets monotonic countdown and reports confirmation")
+        APIClient.failRenewal = true
+        let rejectedExpiry = store.auth?.licenseExpiry
+        let rejectedRenewal = await store.renewLicense("used-key")
+        check(!rejectedRenewal && store.auth?.licenseExpiry == rejectedExpiry && store.chat?.id == "10" && store.errorMessage != nil,
+              "rejected card preserves current lease and visible content")
+        APIClient.failRenewal = false
+
+        APIClient.holdNextRenewal = true
+        let duplicateRenewal = Task { await store.renewLicense("single-submit") }
+        await eventually("held renewal") { APIClient.heldRenewal != nil }
+        let submittedCount = APIClient.renewalKeys.count
+        let duplicateAccepted = await store.renewLicense("duplicate-must-not-submit")
+        check(!duplicateAccepted && APIClient.renewalKeys.count == submittedCount && store.renewingLicense,
+              "pending renewal prevents duplicate card submission")
+        APIClient.heldRenewal?.resume(returning: APIClient.heldRenewalData!); APIClient.heldRenewal = nil
+        let singleAccepted = await duplicateRenewal.value
+        check(singleAccepted && !store.renewingLicense, "completed renewal clears only its own operation state")
+
+        APIClient.holdNextAuth = true
+        store.foregroundChanged(true)
+        await eventually("pre-renewal old auth") { APIClient.heldAuth != nil }
+        let oldAuthData = APIClient.heldAuthData!
+        let newerRenewal = await store.renewLicense("newer-than-auth")
+        let newerExpiry = store.auth?.licenseExpiry
+        APIClient.heldAuth?.resume(returning: oldAuthData); APIClient.heldAuth = nil
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        check(newerRenewal && store.auth?.licenseExpiry == newerExpiry && store.phase == .ready,
+              "late pre-renewal auth cannot roll expiry backward")
+        APIClient.holdNextAuth = true
+        store.foregroundChanged(true)
+        await eventually("pre-renewal old unauthorized") { APIClient.heldAuth != nil }
+        let renewalBeforeOld401 = await store.renewLicense("renew-before-old-401")
+        APIClient.heldAuth?.resume(throwing: APIError(status: 401, message: "old expired response")); APIClient.heldAuth = nil
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        check(renewalBeforeOld401 && store.phase == .ready && TokenVault.value == firstToken && store.errorMessage == nil,
+              "stale unauthorized response cannot undo a newer verified renewal")
+
+        APIClient.holdNextAuth = true
+        store.foregroundChanged(true)
+        await eventually("delayed unchanged expiry sample") { APIClient.heldAuth != nil }
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        let remainingBeforeOldSample = store.remainingLicenseSeconds!
+        APIClient.heldAuth?.resume(returning: APIClient.heldAuthData!); APIClient.heldAuth = nil
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        check((store.remainingLicenseSeconds ?? 0) <= remainingBeforeOldSample,
+              "delayed same-expiry status does not restart the countdown")
+
+        APIClient.holdNextRenewal = true
+        let dismissedRenewal = Task { await store.renewLicense("dismissed-renewal") }
+        await eventually("dismissed renewal request") { APIClient.heldRenewal != nil }
+        store.cancelLicenseRenewal()
+        APIClient.heldRenewal?.resume(returning: APIClient.heldRenewalData!); APIClient.heldRenewal = nil
+        let dismissedAccepted = await dismissedRenewal.value
+        check(!dismissedAccepted && !store.renewingLicense && store.renewalMessage == nil,
+              "leaving renewal UI ignores late confirmation")
+        await store.refreshStatus()
+        check(store.auth?.licenseExpiry == APIClient.fixedExpiry && store.chat?.id == "10",
+              "status refresh recovers server-confirmed renewal without resetting current chat")
+
+        APIClient.holdNextRenewal = true
+        let backgroundRenewal = Task { await store.renewLicense("background-renewal") }
+        await eventually("background renewal request") { APIClient.heldRenewal != nil }
+        store.foregroundChanged(false)
+        APIClient.heldRenewal?.resume(returning: APIClient.heldRenewalData!); APIClient.heldRenewal = nil
+        let backgroundRenewalAccepted = await backgroundRenewal.value
+        check(!backgroundRenewalAccepted && store.chat == nil && store.messages.isEmpty && store.contacts.isEmpty && !store.renewingLicense,
+              "background clears private data and ignores late renewal response")
+        store.foregroundChanged(true)
+        await eventually("renewal foreground recovery") { store.phase == .ready && store.auth?.licenseExpiry == APIClient.fixedExpiry }
+        check(store.auth?.contentIdentity == renewalIdentity && TokenVault.value == firstToken,
+              "foreground validates renewed expiry using the retained session")
+
+        APIClient.holdNextRenewal = true
+        let oldTokenRenewal = Task { await store.renewLicense("old-token-renewal") }
+        await eventually("old token renewal request") { APIClient.heldRenewal != nil }
+        await store.logout()
+        APIClient.sessionToken = "replacement-session"
+        await store.login(username: "tester", password: "isolated-password", register: false)
+        APIClient.heldRenewal?.resume(throwing: APIError(status: 401, message: "old token rejected")); APIClient.heldRenewal = nil
+        let oldTokenAccepted = await oldTokenRenewal.value
+        check(!oldTokenAccepted && store.phase == .ready && TokenVault.value == "replacement-session" && store.renewalMessage == nil,
+              "old-token renewal failure cannot log out a replacement login")
+
+        APIClient.holdNextRenewal = true
+        let changedScopeRenewal = Task { await store.renewLicense("scope-renewal") }
+        await eventually("scope renewal request") { APIClient.heldRenewal != nil }
+        APIClient.contentScope = "replacement-renewal-scope"
+        await store.refreshStatus()
+        APIClient.heldRenewal?.resume(returning: APIClient.heldRenewalData!); APIClient.heldRenewal = nil
+        let changedScopeAccepted = await changedScopeRenewal.value
+        check(!changedScopeAccepted && store.auth?.content_scope == "replacement-renewal-scope" && store.chat == nil && store.messages.isEmpty,
+              "scope change rejects delayed renewal and clears prior private data")
+        APIClient.renewReplyScope = "unexpected-renewal-scope"
+        let malformedRenewal = await store.renewLicense("invalid-renewal-response")
+        check(!malformedRenewal && store.phase == .signedOut && store.auth == nil && TokenVault.value == nil,
+              "renewal changing scope fails closed and clears credentials")
+        APIClient.renewReplyScope = nil
+
+        APIClient.fixedExpiry = Date().timeIntervalSince1970 + 0.35
+        await store.login(username: "tester", password: "isolated-password", register: false)
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        APIClient.holdNextRenewal = true
+        let nearDeadlineRenewal = Task { await store.renewLicense("renewal-near-deadline") }
+        await eventually("near deadline renewal request") { APIClient.heldRenewal != nil }
+        APIClient.holdNextAuth = true
+        await eventually("deadline status request") { APIClient.heldAuth != nil }
+        check(store.phase == .validating, "elapsed cached deadline hides content during authoritative renewal check")
+        APIClient.heldRenewal?.resume(returning: APIClient.heldRenewalData!); APIClient.heldRenewal = nil
+        let delayedRenewalAccepted = await nearDeadlineRenewal.value
+        APIClient.heldAuth?.resume(throwing: APIError(status: 401, message: "stale deadline response")); APIClient.heldAuth = nil
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        check(delayedRenewalAccepted && store.phase == .ready && (store.remainingLicenseSeconds ?? 0) > 590,
+              "server-confirmed delayed renewal supersedes a stale deadline rejection")
         await store.logout()
 
+        APIClient.fixedExpiry = Date().timeIntervalSince1970 + 0.15
+        await store.login(username: "tester", password: "isolated-password", register: false)
+        store.foregroundChanged(false)
+        APIClient.fixedExpiry! += 600
+        try? await Task.sleep(nanoseconds: 200_000_000)
+        store.foregroundChanged(true)
+        await eventually("other device background renewal") { store.phase == .ready && (store.remainingLicenseSeconds ?? 0) > 590 }
+        check(TokenVault.value == "replacement-session", "foreground accepts another device renewal past cached deadline only after server validation")
+        await store.logout()
+        APIClient.fixedExpiry = Date().timeIntervalSince1970 + 0.3
+        APIClient.holdNextAuth = true
+        await store.login(username: "tester", password: "isolated-password", register: false)
+        await eventually("old foreground status waiting") { APIClient.heldAuth != nil }
+        APIClient.fixedExpiry! += 600
+        await eventually("other device foreground renewal") { (store.remainingLicenseSeconds ?? 0) > 590 }
+        APIClient.heldAuth?.resume(returning: APIClient.heldAuthData!); APIClient.heldAuth = nil
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        check(store.phase == .ready && store.auth?.canRenewTimedLicense == true && (store.remainingLicenseSeconds ?? 0) > 590,
+              "deadline verification detects another device renewal and rejects old status afterward")
+        await store.logout()
+        APIClient.fixedExpiry = Date().timeIntervalSince1970 + 0.1
+        await store.login(username: "tester", password: "isolated-password", register: false)
+        await eventually("timed real expiry") { store.phase == .signedOut }
+        check(TokenVault.value == nil && store.chats.isEmpty && store.contacts.isEmpty && store.messages.isEmpty && !store.renewingLicense,
+              "confirmed timed expiry logs out and clears all local private data")
+        let expiredRenewalCount = APIClient.renewalKeys.count
+        let expiredRenewal = await store.renewLicense("expired-must-not-submit")
+        check(!expiredRenewal && APIClient.renewalKeys.count == expiredRenewalCount, "expired lease cannot submit a renewal card")
+        APIClient.fixedExpiry = Date().timeIntervalSince1970 + 60
+        await store.login(username: "tester", password: "isolated-password", register: false)
+        APIClient.failRenewal = true; APIClient.renewalFailureCode = "RENEWAL_NOT_ACTIVE"
+        let serverRejectedLease = await store.renewLicense("server-expired-lease")
+        check(!serverRejectedLease && store.phase == .signedOut && TokenVault.value == nil && store.contacts.isEmpty && store.messages.isEmpty,
+              "server-confirmed inactive renewal immediately clears the local session")
+        APIClient.failRenewal = false; APIClient.renewalFailureCode = "LICENSE_USED"
+        APIClient.fixedExpiry = nil; APIClient.shortExpiryDeadline = nil
+        APIClient.licenseKind = "exclusive"; APIClient.contentPolicy = "telegram_full"
 
         APIClient.shortExpiry = true
         await store.login(username: "tester", password: "isolated-password", register: false)

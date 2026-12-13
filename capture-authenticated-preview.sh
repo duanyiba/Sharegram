@@ -36,7 +36,7 @@ import UIKit
         let user: [String: Any] = ["id":"visual-fixture", "username":"界面验收", "account_id":unbound ? NSNull() : "fixture-account", "license_expires_at":expiry, "reserved_account_id":reserved]
         let auth: [String: Any] = ["state":unbound ? "unassigned" : "ready", "mode":"telegram", "user":user, "server_time":now, "expires_at":expiry,
             "license_kind":unbound ? NSNull() : (timed ? "timed" : "exclusive"),
-            "content_policy":unbound ? NSNull() : (timed ? "since_activation" : "telegram_full"),
+            "content_policy":unbound ? NSNull() : (timed ? "explicit_contacts_v1" : "telegram_full"),
             "content_scope":unbound ? NSNull() : (timed ? "fixture-timed" : "fixture-exclusive")]
         fixture.auth = try! JSONDecoder().decode(AuthReply.self, from: JSONSerialization.data(withJSONObject: auth))
         fixture.phase = unbound ? .waiting : .ready

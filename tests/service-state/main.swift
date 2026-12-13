@@ -36,10 +36,20 @@ for state in ["unsupported", "loading", "closed", "waiting_account", "unconfigur
     check(!value.canChat && !value.canActivate, "nonready state denied: " + state)
 }
 var timedPayload = readyPayload
-timedPayload["license_kind"] = "timed"; timedPayload["content_policy"] = "since_activation"
+timedPayload["license_kind"] = "timed"; timedPayload["content_policy"] = "explicit_contacts_v1"
 let timed = try decode(timedPayload)
 check(timed.canChat && timed.licenseKind == .timed, "timed isolated policy permits ready content")
 check(timed.contentIdentity != ready.contentIdentity, "card kind and policy are part of content identity")
+var previousTimed = timedPayload; previousTimed["content_policy"] = "since_activation"
+check(try !decode(previousTimed).canChat, "previous broad timed policy fails closed")
+var renewableTimed = timedPayload; renewableTimed["expires_at"] = 2000; renewableTimed["server_time"] = 1000
+check(try decode(renewableTimed).canRenewTimedLicense, "active timed card can renew")
+check(!timed.canRenewTimedLicense, "missing expiry metadata cannot enable renewal")
+var expiredTimed = renewableTimed; expiredTimed["expires_at"] = 1000
+check(try !decode(expiredTimed).canRenewTimedLicense, "expired timed card cannot renew")
+var renewableExclusive = readyPayload; renewableExclusive["expires_at"] = 2000; renewableExclusive["server_time"] = 1000
+check(try !decode(renewableExclusive).canRenewTimedLicense, "exclusive card has no timed renewal entry")
+check(!unassigned.canRenewTimedLicense, "unassigned user cannot renew a nonexistent lease")
 var changedScope = readyPayload; changedScope["content_scope"] = "opaque/scope-b"
 check(try decode(changedScope).contentIdentity != ready.contentIdentity, "scope change invalidates content identity")
 for key in ["license_kind", "content_policy", "content_scope"] {
@@ -54,7 +64,7 @@ for key in ["license_kind", "content_policy", "content_scope"] {
 }
 for (key, value) in [("license_kind", "unknown"), ("content_policy", "unknown"),
                      ("content_scope", ""), ("content_scope", " \n"),
-                     ("content_policy", "since_activation")] {
+                     ("content_policy", "explicit_contacts_v1")] {
     var invalid = readyPayload; invalid[key] = value
     check(try !decode(invalid).canChat, "unknown, blank or mismatched policy denied")
 }
