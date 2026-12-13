@@ -169,6 +169,10 @@ struct Message: Decodable, Identifiable {
     let reply: MessageQuote?
     let entities: [RichEntity]?
     let media: MessageMedia?
+    var reactions: [MessageReaction]? = nil
+    var edit_kind: String? = nil
+    var edited: Bool? = nil
+    var forwarded: Bool? = nil
     init(id: String, chat_id: String, text: String, outgoing: Bool, date: Double, status: String?,
          is_read: Bool? = nil, sticker: Sticker? = nil, sender: Contact? = nil, reply: MessageQuote? = nil,
          entities: [RichEntity]? = nil, media: MessageMedia? = nil) {
@@ -264,6 +268,41 @@ struct MessageMedia: Decodable {
         self.protected = protected; self.spoiler = spoiler; self.has_text = has_text
     }
 }
+/// The id is stable across retries of this exact file, caption and reply.
+struct OutgoingAttachment: Identifiable {
+    let id = UUID()
+    let kind: String
+    let data: Data
+    let filename: String
+    let mime: String
+    let width: Int
+    let height: Int
+    let duration: Int
+
+    init(kind: String, data: Data, filename: String, mime: String,
+         width: Int = 0, height: Int = 0, duration: Int = 0) {
+        self.kind = kind
+        self.data = data
+        self.filename = filename
+        self.mime = mime
+        self.width = width
+        self.height = height
+        self.duration = duration
+    }
+}
+
+struct MessageReaction: Decodable {
+    let emoji: String
+    let count: Int
+    let chosen: Bool
+}
+struct ActionResult: Decodable {
+    let ok: Bool
+    let ids: [String]?
+    let chat: Chat?
+    let pending: Bool?
+}
+struct ChunkResult: Decodable { let ok: Bool; let next_offset: Int }
 struct MediaRangeReply: Decodable {
     let token: String
     let size: Int
@@ -276,6 +315,7 @@ struct Sticker: Decodable, Identifiable {
     let id: String
     let emoji: String
     let image: String?
+    var animated: Bool? = nil
 }
 struct StickerReply: Decodable { let stickers: [Sticker] }
 struct StickerImageReply: Decodable { let image: String? }
@@ -419,7 +459,7 @@ final class APIClient: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
         if let token = token { request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization") }
         if let body = body {
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            request.httpBody = try JSONSerialization.data(withJSONObject: body)
+            request.httpBody = try JSONSerialization.data(withJSONObject: body, options: .withoutEscapingSlashes)
         }
         let session = try sessionForRequest()
         let (data, response) = try await session.data(for: request)

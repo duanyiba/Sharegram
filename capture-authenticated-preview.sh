@@ -23,7 +23,7 @@ assert views.count(marker) == 1
 views = views.replace(marker, '@State private var tab: MainTab = ProcessInfo.processInfo.environment["BRIDGECHAT_FIXTURE_SCREEN", default: ""].contains("settings") ? .settings : ProcessInfo.processInfo.environment["BRIDGECHAT_FIXTURE_SCREEN", default: ""].contains("contacts") ? .contacts : .chats')
 # Override only the fixture target. The shipping app has no fixture hooks.
 views = views.replace('@State private var showingStickers = false', '@State private var showingStickers = ProcessInfo.processInfo.environment["BRIDGECHAT_FIXTURE_SCREEN"] == "chat-stickers"')
-views = views.replace('let result = try await store.loadStickers()', 'let result = try FixtureApp.samples()')
+views = views.replace('let result = try await store.loadStickers(animated: animated)', 'let result = try FixtureApp.samples()')
 views = views.replace('let result = try await store.profile(source)', 'let result = try FixtureApp.person()')
 views = views.replace('let data = try? await store.avatar(source)', 'let data = FixtureApp.photo(source)')
 views = views.replace('return try await store.loadMedia(message, variant: variant)', 'return FixtureApp.picture("🌅")')
@@ -34,6 +34,9 @@ views = views.replace('try await store.groupMembers(chat.id, query: String(token
 views = views.replace('@State private var text = ""\n    @State private var composerFocused', '@State private var text = ProcessInfo.processInfo.environment["BRIDGECHAT_FIXTURE_SCREEN"] == "chat-mentions" ? "收到 @" : ""\n    @State private var composerFocused')
 views = views.replace('@State private var cursor = 0', '@State private var cursor = ProcessInfo.processInfo.environment["BRIDGECHAT_FIXTURE_SCREEN"] == "chat-mentions" ? 4 : 0')
 views = views.replace('@State private var activationFailure: String?', '@State private var activationFailure: String? = ProcessInfo.processInfo.environment["BRIDGECHAT_FIXTURE_SCREEN"] == "settings-unbound-failed" ? "暂无可用的已授权账号，卡密未消耗。请稍后重试或联系管理员。" : nil')
+views = views.replace('@State private var selection: ComposerSelection?', '@State private var selection: ComposerSelection? = ProcessInfo.processInfo.environment["BRIDGECHAT_FIXTURE_SCREEN"] == "chat-compose" ? (try? ComposerReader.photo(UIImage(data: FixtureApp.picture("🌅"))!)) : nil')
+views = views.replace('@State private var selecting = false', '@State private var selecting = ProcessInfo.processInfo.environment["BRIDGECHAT_FIXTURE_SCREEN"] == "chat-multi"')
+views = views.replace('@State private var selectedIDs = Set<String>()', '@State private var selectedIDs = ProcessInfo.processInfo.environment["BRIDGECHAT_FIXTURE_SCREEN"] == "chat-multi" ? Set(["2","4"]) : Set<String>()')
 host = r'''import SwiftUI
 import UIKit
 @main @MainActor struct FixtureApp: App {
@@ -105,7 +108,7 @@ import UIKit
                 Message(id:"4",chat_id:"10",text:"好的，我再试试多行输入和历史消息。",outgoing:true,date:now-300,status:"sent",is_read:false)
             ]
         }
-        if ["chat-mentions","chat-cards","chat-channel"].contains(screen) {
+        if ["chat-mentions","chat-cards","chat-channel","chat-gallery"].contains(screen) {
             fixture.chat = try! Self.group().chat
             let person = fixture.contacts[0]
             let first = Message(id:"1",chat_id:"-500",text:"周末去看展吗？",outgoing:false,date:now-600,status:"sent",sender:person)
@@ -118,6 +121,11 @@ import UIKit
             let doc = Message(id:"5",chat_id:"-500",text:"",outgoing:false,date:now-300,status:"sent",
                               media:MessageMedia(kind:"document",title:"展览手册.pdf",size:105490,file:"fixture"))
             fixture.messages = screen == "chat-mentions" ? [first,second] : screen == "chat-channel" ? [link,doc] : [photo,link,doc]
+        }
+        if screen == "chat-multi" || screen == "chat-light" {
+            fixture.messages[1].edited = true
+            fixture.messages[1].reactions = [MessageReaction(emoji:"👍",count:1,chosen:false)]
+            fixture.messages[2].reactions = [MessageReaction(emoji:"❤",count:1,chosen:true)]
         }
         if screen.hasPrefix("search-") {
             fixture.searchQuery = screen == "search-empty" ? "没有匹配的关键词" : screen == "search-dark" ? "@new_friend" : "周末"
@@ -154,6 +162,14 @@ import UIKit
                     PersonProfileScreen(source: .contact("7"), name: "林晓", openChat: {})
                 } else if ProcessInfo.processInfo.environment["BRIDGECHAT_FIXTURE_SCREEN"] == "community" {
                     CommunityScreen(chat: try! FixtureApp.group().chat)
+                } else if ProcessInfo.processInfo.environment["BRIDGECHAT_FIXTURE_SCREEN"] == "chat-compose" {
+                    AttachmentComposer(source: .library, chatID: "10", destination: "产品交流", replyTo: nil) {}
+                } else if ProcessInfo.processInfo.environment["BRIDGECHAT_FIXTURE_SCREEN"] == "chat-voice" {
+                    AttachmentComposer(source: .voice, chatID: "10", destination: "产品交流", replyTo: nil) {}
+                } else if ProcessInfo.processInfo.environment["BRIDGECHAT_FIXTURE_SCREEN"] == "chat-gallery" {
+                    ChatMediaBrowser(chatID: "-500")
+                } else if ProcessInfo.processInfo.environment["BRIDGECHAT_FIXTURE_SCREEN"] == "chat-forward", let chat = store.chat {
+                    ActionSheetContent(plan: MessagePlan(.forward, [store.messages[1]]), chat: chat) { _ in }
                 } else { RootScreen() }
             }.environmentObject(store).tint(ChatTheme.accent)
         }
@@ -195,7 +211,7 @@ capture_fixture() {
 }
 prepare_preview
 recoveries=0
-for screen in chat-mentions chat-cards community chat-channel profile contacts-light chats-light chats-dark chats-unbound settings-unbound settings-bound chat-light chat-dark contacts-dark contacts-unbound chats-timed contacts-timed settings-timed settings-reserved search-light search-dark search-empty search-context chat-stickers settings-unbound-failed; do
+for screen in chat-compose chat-voice chat-multi chat-forward chat-gallery chat-mentions chat-cards community chat-channel profile contacts-light chats-light chats-dark chats-unbound settings-unbound settings-bound chat-light chat-dark contacts-dark contacts-unbound chats-timed contacts-timed settings-timed settings-reserved search-light search-dark search-empty search-context chat-stickers settings-unbound-failed; do
   appearance=light
   [[ "$screen" != *dark ]] || appearance=dark
   until capture_fixture "$screen" "$appearance"; do
@@ -214,7 +230,7 @@ source, build, artifacts = map(Path, sys.argv[1:])
 digest = hashlib.sha256((source/'BridgeChat/BridgeChatApp.swift').read_text('utf-8').encode()).hexdigest()
 assert digest == (build/'fixture-production-ui.sha256').read_text('ascii')
 files = sorted(artifacts.glob('ios-fixture-*.png'))
-assert len(files) == 25 and all(p.stat().st_size > 10000 for p in files)
+assert len(files) == 30 and all(p.stat().st_size > 10000 for p in files)
 report = {'ok':True, 'production_source_unchanged':True, 'production_ui_sha256':digest,
           'screenshot_display':1,
           'scope':'Separate simulator-only fixture host. Real UI views, synthetic visual data. Not real account authorization; fixture host is excluded from the delivered IPA.',

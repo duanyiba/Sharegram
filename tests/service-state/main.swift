@@ -118,3 +118,12 @@ precondition(mark.edited(range:NSRange(location:0,length:0),replacement:"🦊")?
 precondition(mark.edited(range:NSRange(location:3,length:1),replacement:"Z") == nil)
 print("PASS: 5 decoded community, entity, media and UTF-16 mention checks")
 
+
+let changed = try JSONDecoder().decode(Message.self, from: Data(#"{"id":"44","chat_id":"10","text":"hello","outgoing":true,"date":1,"edit_kind":"text","forwarded":true,"edited":true,"reactions":[{"emoji":"👍","count":2,"chosen":true}]}"#.utf8))
+precondition(changed.edited == true && changed.forwarded == true && changed.edit_kind == "text")
+precondition(changed.reactions?.first?.count == 2 && changed.reactions?.first?.chosen == true)
+let animated = try JSONDecoder().decode(Sticker.self, from: Data(#"{"id":"sample","emoji":"👍","animated":true}"#.utf8))
+precondition(animated.animated == true)
+let part = try JSONDecoder().decode(ChunkResult.self, from: Data(#"{"ok":true,"next_offset":196608}"#.utf8))
+precondition(part.ok && part.next_offset == 192 * 1024)
+print("PASS: 4 decoded editing, reactions, motion stickers and upload checks")

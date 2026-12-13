@@ -1,5 +1,6 @@
 import Foundation
 import SwiftUI
+import CryptoKit
 
 @MainActor final class SessionStore: ObservableObject {
     enum Phase { case signedOut, validating, waiting, ready }
@@ -342,7 +343,7 @@ import SwiftUI
             || path == "v1/contacts" || path.hasPrefix("v1/contacts/")
             || path == "v1/search" || path.hasPrefix("v1/search/")
             || path == "v1/profile" || path == "v1/avatar" || path == "v1/stickers" || path == "v1/stickers/image"
-            || path == "v1/media" || path.hasPrefix("v1/links/")
+            || path == "v1/media" || path.hasPrefix("v1/links/") || path == "v1/actions" || path.hasPrefix("v1/uploads/")
         if chatRequest && (phase != .ready || auth?.canChat != true) { throw CancellationError() }
         let requestEpoch = epoch, revision = authorizationRevision
         do {
@@ -856,26 +857,29 @@ import SwiftUI
         rememberAvatar(source, data)
         return data
     }
-    func loadStickers() async throws -> [Sticker] {
-        let result: StickerReply = try await authorized("v1/stickers", method: "POST", body: [:])
+    func loadStickers(animated: Bool = false) async throws -> [Sticker] {
+        let result: StickerReply = try await authorized("v1/stickers", method: "POST", body: animated ? ["kind":"animated"] : [:])
         try Task.checkCancellation()
         return uniqueSearchItems(result.stickers.filter { validSticker($0.id) })
     }
     private func validSticker(_ id: String) -> Bool {
         id.range(of: "^[A-Za-z0-9_-]{32}$", options: .regularExpression) != nil
     }
-    func stickerImage(_ id: String) async throws -> Data? {
+    func stickerImage(_ id: String, animated: Bool = false) async throws -> Data? {
         guard validSticker(id) else { return nil }
         try await beginImage()
         defer { activeImages -= 1 }
-        if let image = stickerImages[id] { return image }
-        let reply: StickerImageReply = try await authorized("v1/stickers/image", method: "POST", body: ["id": id])
+        let cacheKey = (animated ? "motion:" : "") + id
+        if let image = stickerImages[cacheKey] { return image }
+        var params: [String: Any] = ["id": id]
+        if animated { params["animated"] = true }
+        let reply: StickerImageReply = try await authorized("v1/stickers/image", method: "POST", body: params)
         try Task.checkCancellation()
         guard let data = mediaData(reply.image) else { return nil }
         if stickerImages.count >= 48 || stickerImages.values.reduce(0, { $0 + $1.count }) > 8_000_000 {
             stickerImages.removeAll()
         }
-        stickerImages[id] = data
+        stickerImages[cacheKey] = data
         return data
     }
     func sendSticker(chatID: String, sticker: Sticker, replyTo: String? = nil) async -> Bool {
@@ -932,6 +936,104 @@ import SwiftUI
             return true
         } catch { if requestEpoch == epoch && selection == chatSelection { present(error) }; return false }
     }
+    func sendAttachment(_ file: OutgoingAttachment, chatID: String, caption: String, replyTo: String?,
+                        progress: @escaping (Double) -> Void) async throws {
+        guard !busy, foreground, phase == .ready, auth?.canChat == true,
+              chat?.id == chatID, chat?.canCompose == true else { throw CancellationError() }
+        let bad = APIError(status: 0, message: "上传结果无法确认，请刷新聊天后再试。")
+        let size = file.data.count
+        guard (1...20*1024*1024).contains(size), caption.utf16.count <= 1024,
+              ["photo","video","voice","document"].contains(file.kind) else {
+            throw APIError(status: 400, message: "请选择不超过 20 MiB 的文件，说明限 1024 个字符。")
+        }
+        let identity = auth?.contentIdentity, selection = chatSelection, current = epoch
+        func check() throws {
+            try Task.checkCancellation()
+            guard foreground, phase == .ready, !isExpired(), epoch == current,
+                  auth?.contentIdentity == identity, chat?.id == chatID, chatSelection == selection else {
+                throw CancellationError()
+            }
+        }
+        let operation = startBusy()
+        defer { finishBusy(operation) }
+        let key = file.id.uuidString.lowercased()
+        let checksum = await Task.detached(priority: .userInitiated) {
+            SHA256.hash(data: file.data).map { String(format: "%02x", $0) }.joined()
+        }.value
+        let step = 192 * 1024
+        var committing = false
+        do {
+            for offset in stride(from: 0, to: size, by: step) {
+                try check()
+                let next = min(offset + step, size)
+                let args: [String: Any] = [
+                    "chat_id": chatID, "request_id": key, "size": size, "kind": file.kind,
+                    "filename": file.filename, "width": file.width, "height": file.height,
+                    "duration": file.duration, "offset": offset, "sha256": checksum,
+                    "data": file.data.subdata(in: offset..<next).base64EncodedString()
+                ]
+                let part: ChunkResult = try await authorized("v1/uploads/chunk", method: "POST", body: args)
+                try check()
+                guard part.ok, part.next_offset == next else { throw bad }
+                progress(0.96 * Double(next) / Double(size))
+            }
+            try check()
+            var send: [String: Any] = ["chat_id": chatID, "request_id": key, "sha256": checksum, "caption": caption]
+            if let replyTo = replyTo { send["reply_to"] = replyTo }
+            committing = true
+            let item: Message = try await authorized("v1/uploads/send", method: "POST", body: send)
+            try check()
+            guard item.chat_id == chatID, item.outgoing, item.status != "failed" else { throw bad }
+            progress(1)
+            await refreshCurrentChat()
+        } catch {
+            if !committing, epoch == current, auth?.contentIdentity == identity {
+                let original = current
+                Task { @MainActor [weak self] in
+                    guard let self = self, self.foreground, original == self.epoch else { return }
+                    let _: OKReply? = try? await self.authorized("v1/uploads/cancel", method: "POST",
+                                                                body: ["chat_id": chatID,"request_id": key])
+                }
+            }
+            throw error
+        }
+    }
+
+    func messageAction(_ name: String, chatID: String, messageID: String? = nil,
+                       options: [String: Any] = [:], requestID: UUID = UUID()) async throws -> ActionResult {
+        try Task.checkCancellation()
+        guard foreground, phase == .ready, auth?.canChat == true, chat?.id == chatID else { throw CancellationError() }
+        let selection = chatSelection, identity = auth?.contentIdentity
+        var params = options
+        params["action"] = name
+        if name != "saved_chat" { params["chat_id"] = chatID }
+        if let id = messageID {
+            guard validMessageID(id) else { throw APIError(status: 400, message: "消息无效。") }
+            params["message_id"] = id
+            params["request_id"] = requestID.uuidString.lowercased()
+        }
+        let response: ActionResult = try await authorized("v1/actions", method: "POST", body: params)
+        try Task.checkCancellation()
+        guard response.ok, chatSelection == selection, identity == auth?.contentIdentity, chat?.id == chatID else {
+            throw CancellationError()
+        }
+        return response
+    }
+
+    func openSavedMessages(from chatID: String) async throws {
+        guard auth?.licenseKind == .exclusive else { throw CancellationError() }
+        let result = try await messageAction("saved_chat", chatID: chatID)
+        guard let target = result.chat, validContactID(target.id), let old = chat, old.id == chatID else {
+            throw APIError(status: 0, message: "收藏夹暂时无法打开。")
+        }
+        if old.id != target.id {
+            if previousChats.count >= 12 { previousChats.removeFirst() }
+            previousChats.append(old)
+            open(target)
+        }
+    }
+
+
     func logout() async {
         let oldToken = token
         let client = try? APIClient.configured()

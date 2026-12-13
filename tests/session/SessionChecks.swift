@@ -10,6 +10,7 @@ import Foundation
 
 @MainActor final class APIClient {
     let baseURL = URL(string: "https://isolated.invalid")!
+    static var uploadParts = [Int]()
     static var paths: [String] = []
     static var state = "ready"
     static var mode = "telegram"
@@ -119,6 +120,18 @@ import Foundation
             }
             Self.account = Self.reservedAccount ?? "test-account"; Self.state = "ready"
             data = Self.authData
+        } else if path == "v1/uploads/chunk" {
+            precondition(method == "POST" && body?["chat_id"] as? String == "10")
+            let offset = body!["offset"] as! Int
+            let size = Data(base64Encoded: body!["data"] as! String)!.count
+            Self.uploadParts.append(size)
+            data = Self.json(["ok":true, "next_offset":offset+size])
+        } else if path == "v1/uploads/send" {
+            precondition(body?["caption"] as? String == "附件" && body?["chat_id"] as? String == "10")
+            data = Self.json(["id":"111","chat_id":"10","text":"附件","outgoing":true,"date":5,"status":"sent"])
+        } else if path == "v1/actions" {
+            precondition(method == "POST" && body?["action"] as? String == "react" && body?["message_id"] as? String == "101")
+            data = Self.json(["ok":true])
         } else if path == "v1/profile" {
             precondition(method == "POST")
             data = Self.json(["user":["id":"7","display_name":"林晓","username":"lin_xiao"],"bio":"简介","avatar":"AQID"])
@@ -345,6 +358,19 @@ import Foundation
         await store.refreshStatus()
         store.open(chat)
         await eventually("restored messages") { store.messages.count == 1 && !store.loadingMessages }
+        do {
+            let file = OutgoingAttachment(kind:"document", data:Data(repeating:255,count:192*1024+3), filename:"文档.dat", mime:"application/octet-stream")
+            var progress: [Double] = []
+            try await store.sendAttachment(file, chatID:"10", caption:"附件", replyTo:nil) { progress.append($0) }
+            check(APIClient.uploadParts == [192*1024, 3], "attachment exact bytes across two bounded chunks")
+            check(progress.count == 3 && progress.last == 1 && !store.busy, "upload progress completes only after message acknowledgement")
+            let reaction = try await store.messageAction("react", chatID:"10", messageID:"101", options:["emoji":"👍", "add":true])
+            check(reaction.ok, "reaction request carries message and chat")
+            do {
+                try await store.sendAttachment(file, chatID:"20", caption:"", replyTo:nil) { _ in }
+                fatalError("cross-chat attachment")
+            } catch { check(APIClient.uploadParts.count == 2, "wrong conversation never uploads") }
+        } catch { fatalError("isolated attachment check failed: \(error)") }
         APIClient.account = "replacement-account"
         await store.refreshStatus()
         check(store.phase == .ready && store.messages.isEmpty && store.chat == nil, "account change clears previous messages")

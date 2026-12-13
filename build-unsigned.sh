@@ -69,6 +69,26 @@ PY
 xcrun swiftc -parse-as-library "$build_root/APIModels.swift" BridgeChat/SessionStore.swift \
   tests/session/SessionChecks.swift tests/session/SearchChecks.swift -o "$build_root/session-check"
 "$build_root/session-check" | tee "$artifact_dir/session-validation.txt"
+python3 - "$build_root/OpusCheck.swift" <<'PY'
+from pathlib import Path
+import sys
+s = Path('BridgeChat/BridgeChatApp.swift').read_text('utf8')
+opus = s[s.index("private enum OpusVoice {"):s.index("private struct LocalMediaPreview:")]
+Path(sys.argv[1]).write_text("import Foundation\n" + opus + '''
+@main struct Check {
+    static func main() async {
+        let source = Data(base64Encoded: "T2dnUwACAAAAAAAAAAA0EgAAAAAAAJC1h3EBE09wdXNIZWFkAQE4AYC7AAAAAABPZ2dTAAAAAAAAAAAAADQSAAABAAAABJvfWQEQT3B1c1RhZ3MAAAAAAAAAAE9nZ1MABIAWAAAAAAAANBIAAAIAAAAHfUQuBgMDAwMDA/j//vj//vj//vj//vj//vj//g==")!
+        let result = await OpusVoice.caf(source)
+        precondition(result?.count == 168 && result?.prefix(4) == Data("caff".utf8))
+        let bad = await OpusVoice.caf(Data(source.dropLast()))
+        precondition(bad == nil)
+        print("PASS: 2 Opus packet and truncation checks")
+    }
+}
+''',encoding='utf8')
+PY
+xcrun swiftc -parse-as-library "$build_root/OpusCheck.swift" -o "$build_root/opus-check"
+"$build_root/opus-check" | tee -a "$artifact_dir/service-state-validation.txt"
 
 xcodebuild archive \
   -project BridgeChat.xcodeproj -scheme BridgeChat -configuration Release \
