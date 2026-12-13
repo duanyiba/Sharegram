@@ -10,7 +10,7 @@ import UIKit
                 RootScreen().environmentObject(store)
                 if scenePhase != .active {
                     ChatTheme.canvas.ignoresSafeArea()
-                        .overlay(VStack(spacing: 16) { ChatMark(size: 66); Text("桥聊").font(.title2.bold()) })
+                        .overlay(VStack(spacing: 16) { ChatMark(size: 66); Text("Bridgegram").font(.title2.bold()) })
                         .accessibilityHidden(true)
                 }
             }
@@ -97,8 +97,8 @@ struct LoginScreen: View {
             VStack(spacing: 28) {
                 VStack(spacing: 14) {
                     ChatMark(size: 78).padding(.bottom, 5)
-                    Text(register ? "创建桥聊账号" : "欢迎回来").font(.largeTitle.bold())
-                    Text(register ? "注册后，可在设置中绑定卡密。" : "登录桥聊，继续你的会话。")
+                    Text(register ? "创建账号" : "欢迎回来").font(.largeTitle.bold())
+                    Text(register ? "注册后，可在设置中绑定卡密。" : "登录 Bridgegram，继续你的会话。")
                         .font(.subheadline).foregroundColor(.secondary)
                 }.padding(.top, 24)
                 VStack(spacing: 20) {
@@ -142,7 +142,7 @@ struct LoginScreen: View {
                 }
                 VStack(spacing: 8) {
                     Text("登录后进入主界面，卡密可在设置中绑定。")
-                    Text("桥聊 · Telegram 第三方客户端").font(.caption2)
+                    Text("Bridgegram · Telegram 第三方客户端").font(.caption2)
                 }.font(.caption).foregroundColor(.secondary).multilineTextAlignment(.center)
             }.frame(maxWidth: 400).padding(.horizontal, 28).padding(.bottom, 32).frame(maxWidth: .infinity)
         }
@@ -1582,30 +1582,25 @@ struct AccountScreen: View {
     }
     var body: some View {
         List {
-            Section {
-                HStack(spacing: 16) {
-                    Avatar(title: store.auth?.user?.username ?? "我", size: 64)
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(store.auth?.user?.username ?? "我的账号").font(.title3.bold())
-                        Label("桥聊账号", systemImage: "person.crop.circle").font(.subheadline).foregroundColor(.secondary)
+            if expiry != nil || store.auth?.user?.account_id != nil || store.auth?.hasReservedAccount == true {
+                Section {
+                    if let expiry = expiry {
+                        settingsValue("有效期至", symbol: "clock", value: Date(timeIntervalSince1970: expiry).formatted(date: .abbreviated, time: .shortened))
+                        TimelineView(.periodic(from: .now, by: 1)) { _ in
+                            settingsValue("剩余时间", symbol: "hourglass", value: remainingText(store.remainingLicenseSeconds ?? max(0, expiry - Date().timeIntervalSince1970)))
+                        }
                     }
-                }.padding(.vertical, 9)
-                if let expiry = expiry {
-                    settingsValue("有效期至", symbol: "clock", value: Date(timeIntervalSince1970: expiry).formatted(date: .abbreviated, time: .shortened))
-                    TimelineView(.periodic(from: .now, by: 1)) { _ in
-                        settingsValue("剩余时间", symbol: "hourglass", value: remainingText(store.remainingLicenseSeconds ?? max(0, expiry - Date().timeIntervalSince1970)))
+                    if let kind = store.auth?.licenseKind, store.auth?.user?.account_id != nil {
+                        settingsValue("卡类型", symbol: "key", value: kind == .exclusive ? "专属卡" : "时长卡")
+                        Text(store.auth?.contentDescription ?? "").font(.footnote).foregroundColor(.secondary)
                     }
-                }
-                if let kind = store.auth?.licenseKind, store.auth?.user?.account_id != nil {
-                    settingsValue("卡类型", symbol: "key", value: kind == .exclusive ? "专属卡" : "时长卡")
-                    Text(store.auth?.contentDescription ?? "").font(.footnote).foregroundColor(.secondary)
-                }
-                if store.auth?.hasReservedAccount == true {
-                    settingsValue("专属账号归属", symbol: "person.crop.circle.badge.checkmark", value: "已保留")
-                    Text("到期后保留专属账号归属，绑定有效卡密可恢复使用；管理员显式转换账号成功后可解除该归属。")
-                        .font(.footnote).foregroundColor(.secondary)
-                }
-            } header: { Text("账号") }
+                    if store.auth?.hasReservedAccount == true {
+                        settingsValue("专属账号归属", symbol: "person.crop.circle.badge.checkmark", value: "已保留")
+                        Text("到期后保留专属账号归属，绑定有效卡密可恢复使用；管理员显式转换账号成功后可解除该归属。")
+                            .font(.footnote).foregroundColor(.secondary)
+                    }
+                } header: { Text("卡密状态") }
+            }
             if store.auth?.canRenewTimedLicense == true {
                 Section {
                     Text("输入一张未使用的时长卡，将时长累加到原到期时间；当前账号、好友和消息保持不变。")
@@ -1651,7 +1646,7 @@ struct AccountScreen: View {
                 } header: { Text("服务状态") }
             }
             Section {
-                settingsValue("当前版本", symbol: "app.badge", value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.6.0")
+                settingsValue("当前版本", symbol: "app.badge", value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.6.1")
                 Button {
                     checkingUpdate = true
                     Task { await store.checkUpdate(); checkingUpdate = false }
@@ -1677,7 +1672,7 @@ struct AccountScreen: View {
             Section {
                 Button("退出登录", role: .destructive) { confirmLogout = true }.frame(maxWidth: .infinity, minHeight: 36)
             } footer: {
-                Text("桥聊 · 使用 Telegram API 的第三方客户端").frame(maxWidth: .infinity).multilineTextAlignment(.center)
+                Text("Bridgegram · 使用 Telegram API 的第三方客户端").frame(maxWidth: .infinity).multilineTextAlignment(.center)
                     .padding(.top, 12).padding(.bottom, 96)
             }
         }
@@ -2390,8 +2385,8 @@ private enum ComposerIssue: LocalizedError {
         case .photoLimits: return "图片发送上限为 10 MiB，长宽比不能超过 20。请裁剪或从“文件”发送。"
         case .movie: return "无法读取视频，请选用可播放的 MP4 或 MOV 文件。"
         case .voice: return "无法处理录音。请确认麦克风未被占用，再试一次。"
-        case .microphone: return "请在系统设置中允许桥聊使用麦克风。"
-        case .camera: return "请在系统设置中允许桥聊使用相机。"
+        case .microphone: return "请在系统设置中允许 Bridgegram 使用麦克风。"
+        case .camera: return "请在系统设置中允许 Bridgegram 使用相机。"
         case .noCamera: return "这台设备当前无法使用相机。"
         case .tooShort: return "录音太短，请至少录制 1 秒。"
         }
