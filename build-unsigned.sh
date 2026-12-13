@@ -67,7 +67,7 @@ if marker not in source:
 Path(sys.argv[1]).write_text(source.split(marker, 1)[0], encoding='utf-8')
 PY
 xcrun swiftc -parse-as-library "$build_root/APIModels.swift" BridgeChat/SessionStore.swift \
-  tests/session/SessionChecks.swift -o "$build_root/session-check"
+  tests/session/SessionChecks.swift tests/session/SearchChecks.swift -o "$build_root/session-check"
 "$build_root/session-check" | tee "$artifact_dir/session-validation.txt"
 
 xcodebuild archive \

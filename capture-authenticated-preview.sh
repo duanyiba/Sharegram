@@ -61,9 +61,40 @@ import UIKit
                 Message(id:"4",chat_id:"10",text:"好的，我再试试多行输入和历史消息。",outgoing:true,date:now-300,status:"sent")
             ]
         }
+        if screen.hasPrefix("search-") {
+            fixture.searchQuery = screen == "search-empty" ? "没有匹配的关键词" : screen == "search-dark" ? "@new_friend" : "周末"
+            if screen != "search-empty" {
+                let searchChat = Chat(id:"10",title:"林晓",last_message:"周末一起看展。",unread_count:0)
+                let target = Message(id:"101",chat_id:"10",text:"周末下午一起看展吧，我把地址发给你。",outgoing:false,date:now-3600,status:nil)
+                let hit = SearchMessage(chat:searchChat,message:target)
+                fixture.searchContacts = [fixture.contacts[0]]
+                fixture.searchChats = [searchChat]
+                fixture.searchMessages = [hit]
+                fixture.searchHasMore = true
+                if screen == "search-dark" {
+                    fixture.searchPublicUser = Contact(id:"12",display_name:"新朋友",username:"new_friend")
+                    fixture.searchPartial = true
+                }
+                if screen == "search-context" {
+                    fixture.selectedSearchMessage = hit
+                    fixture.searchContext = SearchContextReply(chat:searchChat,messages:[
+                        Message(id:"100",chat_id:"10",text:"这周有什么安排？",outgoing:true,date:now-3700,status:"sent"),target,
+                        Message(id:"102",chat_id:"10",text:"好的，周末见。",outgoing:true,date:now-3500,status:"sent")
+                    ],message_id:"101")
+                }
+            }
+        }
         _store = StateObject(wrappedValue: fixture)
     }
-    var body: some Scene { WindowGroup { RootScreen().environmentObject(store) } }
+    var body: some Scene {
+        WindowGroup {
+            Group {
+                if ProcessInfo.processInfo.environment["BRIDGECHAT_FIXTURE_SCREEN", default: ""].hasPrefix("search-") {
+                    AppNavigation { GlobalSearchScreen() }
+                } else { RootScreen() }
+            }.environmentObject(store).tint(ChatTheme.accent)
+        }
+    }
 }
 '''
 (target/'BridgeChat/BridgeChatApp.swift').write_text(host+'\nstruct RootScreen: View {'+views, encoding='utf-8')
@@ -88,7 +119,7 @@ xcrun simctl boot "$device"
 xcrun simctl bootstatus "$device" -b
 xcrun simctl status_bar "$device" override --time '9:41' --dataNetwork wifi --wifiMode active --wifiBars 3 --batteryState charged --batteryLevel 100
 xcrun simctl install "$device" "$build_root/FixtureData/Build/Products/Debug-iphonesimulator/BridgeChat.app"
-for screen in chats-light chats-dark chats-unbound settings-unbound settings-bound chat-light chat-dark contacts-light contacts-dark contacts-unbound chats-timed contacts-timed settings-timed settings-reserved; do
+for screen in chats-light chats-dark chats-unbound settings-unbound settings-bound chat-light chat-dark contacts-light contacts-dark contacts-unbound chats-timed contacts-timed settings-timed settings-reserved search-light search-dark search-empty search-context; do
   appearance=light
   [[ "$screen" != *dark ]] || appearance=dark
   xcrun simctl ui "$device" appearance "$appearance"
@@ -104,7 +135,7 @@ source, build, artifacts = map(Path, sys.argv[1:])
 digest = hashlib.sha256((source/'BridgeChat/BridgeChatApp.swift').read_text('utf-8').encode()).hexdigest()
 assert digest == (build/'fixture-production-ui.sha256').read_text('ascii')
 files = sorted(artifacts.glob('ios-fixture-*.png'))
-assert len(files) == 14 and all(p.stat().st_size > 10000 for p in files)
+assert len(files) == 18 and all(p.stat().st_size > 10000 for p in files)
 report = {'ok':True, 'production_source_unchanged':True, 'production_ui_sha256':digest,
           'screenshot_display':1,
           'scope':'Separate simulator-only fixture host. Real UI views, synthetic visual data. Not real account authorization; fixture host is excluded from the delivered IPA.',

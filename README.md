@@ -1,8 +1,12 @@
 # BridgeChat iOS 用户客户端
 
-原生 SwiftUI 工程，目标 iOS 15 或更高，Bundle ID 为 `app.bridgechat.ios`，版本 `0.4.1`，Build `13`。iOS 26 及以上采用原生 Liquid Glass，旧版 iOS 使用兼容外观。用户接口固定为 `http://203.91.74.14:9979`，不提供地址填写或切换入口。提供用户注册、登录、卡密绑定、好友列表、会话和文字聊天；没有后台管理界面，也不要求手机端输入 Telegram 手机号、验证码或两步验证密码。
+原生 SwiftUI 工程，目标 iOS 15 或更高，Bundle ID 为 `app.bridgechat.ios`，版本 `0.4.2`，Build `14`。iOS 26 及以上采用原生 Liquid Glass，旧版 iOS 使用兼容外观。用户接口固定为 `http://203.91.74.14:9979`，不提供地址填写或切换入口。提供用户注册、登录、卡密绑定、好友列表、会话和文字聊天；没有后台管理界面，也不要求手机端输入 Telegram 手机号、验证码或两步验证密码。
 
 登录后进入“聊天 / 好友 / 设置”主界面，卡密绑定入口位于设置，绑定后显示卡类型、数据范围与有效期。好友页支持名称/用户名搜索、下拉刷新及点开私聊；需要支持本版卡类型与内容范围协议的服务端，不读取手机通讯录，也不自动发送消息。
+
+聊天页提供统一搜索入口，按好友、会话、历史消息分组显示服务端实际结果，支持 350 毫秒输入防抖、查看更多分页及部分来源不可用提示。查询限 1–100 个字符；空白不发请求。消息结果可查看带高亮目标的上下文，再进入正常会话；预览本身不自动标记消息已读。搜索同样受当前卡类型与内容范围限制。
+
+输入完整的 `@用户名` 可精确查找公开个人账号，不搜索公开群组或频道；普通合法用户名提供明确的“查找 @用户名”动作。搜索不会自动添加好友。确认添加时提交 `expected_user_id`，由服务器复核用户名仍对应同一账号；不共享手机号，也不自动发送消息。取消、离页、后台、到期或账号/范围变化会清除查询、结果和上下文，旧响应不得恢复这些内容。
 
 专属卡显示 Telegram 原有好友和会话；时长卡仅显示用户本人本期明确添加的新好友，并且只展示本人主动发送首条消息后开启的私聊。原有联系人、陌生来信、群组和频道不属于该范围。客户端仅接受 `explicit_contacts_v1` 时长卡策略，旧的 `since_activation` 响应不会开放聊天；服务器负责完整筛选与权限核验。客户端不通过清空列表来代替服务端隔离；列表、消息历史、打开好友会话、发送与已读接口均须执行相同的数据范围检查。
 
@@ -19,7 +23,7 @@
 
 此工程提供两种构建入口：GitHub Actions / Mac 上生成**未签名真机 IPA**，以及自行配置证书后导出已签名 IPA。未签名产物需要你使用自己的证书及匹配的描述文件签名后才能安装。构建成功与否以 Actions 的实际运行和产物校验结果为准；真机功能仍需安装后验收。
 
-0.4.1 的验证结果以对应 Actions 运行的 `build-environment.json`、`ipa-validation.json`、`preview-validation.json` 和截图为准。配置升级不代表已经完成云端编译、证书签名或真机安装；旧版本的构建结果不能用于证明本版通过。
+0.4.2 的验证结果以对应 Actions 运行的 `build-environment.json`、`ipa-validation.json`、`preview-validation.json` 和截图为准。配置升级不代表已经完成云端编译、证书签名或真机安装；旧版本的构建结果不能用于证明本版通过。
 
 ## GitHub Actions 生成未签名 IPA
 
@@ -27,7 +31,7 @@
 
 1. 推送工程到 `main`，或在 Actions → **Build unsigned iOS IPA** 中选择 **Run workflow**。
 2. 等待任务成功，在运行页面下载 `BridgeChat-iOS-unsigned-运行序号-尝试次数` artifact（首次构建的名称没有尝试次数后缀）。
-3. 解压 artifact，获得 `BridgeChat-0.4.1-unsigned.ipa`、SHA-256、IPA 校验报告、实际 Xcode/SDK/运行器记录，以及四种中文登录页截图和 OCR 结果。
+3. 解压 artifact，获得 `BridgeChat-0.4.2-unsigned.ipa`、SHA-256、IPA 校验报告、实际 Xcode/SDK/运行器记录，以及四种中文登录页截图和 OCR 结果。
 4. 使用自己的签名工具对 IPA 签名，并配置匹配 Bundle ID 的描述文件，然后安装。
 
 `build-unsigned.sh` 使用 Release、iPhoneOS SDK、`arm64` 架构 Archive，在关闭代码签名后将真实 `.app` 打包到 `Payload/BridgeChat.app`。`verify-unsigned-ipa.py` 检查平台、Mach-O 可执行文件、权限和版本，避免误交付模拟器包或源码压缩包。未签名 IPA 不可直接上传到要求签名的服务器安装发布入口，签名完成后再发布。
@@ -42,11 +46,11 @@ bash build-unsigned.sh
 
 上传源码必须保持 UTF-8；Windows 管道使用 ASCII 转义 JSON，避免本机 GBK 代码页损坏中文。`source-utf8-sha256.json` 记录文本文件的 UTF-8 摘要，CI 在编译前运行 `verify-encoding.py --require-manifest`，构建后启动模拟器检查实际中文显示。修改源码后应同步重新生成摘要清单，不能沿用旧摘要。
 
-构建脚本编译执行 `tests/service-state/main.swift`，以 JSON 解码验证服务状态、卡类型、策略组合、范围缺失与旧响应拒绝；另用独立测试程序 `tests/session/SessionChecks.swift` 验证实际 `SessionStore` 的加载、退出、后台、账号及内容范围切换，并保留延迟消息和好友请求的竞态检查。测试替身仅编入独立测试程序，不进入 App，也不连接网络或钥匙串；执行结果以本次 CI 记录为准。
+构建脚本编译执行 `tests/service-state/main.swift`，以 JSON 解码验证服务状态、卡类型、策略组合、范围缺失与旧响应拒绝；另用独立测试程序 `tests/session/SessionChecks.swift` 与 `tests/session/SearchChecks.swift` 验证实际 `SessionStore` 的加载、退出、后台、账号及内容范围切换，并保留延迟消息和好友请求的竞态检查。测试替身仅编入独立测试程序，不进入 App，也不连接网络或钥匙串；执行结果以本次 CI 记录为准。
 
 原生模拟器检查覆盖浅色、深色、紧凑屏幕和 XXXL 大字登录页，均使用新的模拟设备和真实未登录入口。紧凑设备优先选择可启动的 iPhone SE 第三代或 mini，不支持时记录实际替代型号，不能将其当作 SE 验证。`simulator-selection.json` 和 `preview-validation.json` 记录设备、系统、实际显示设置、图片尺寸及 OCR 文字坐标。截图人工复核与 OCR 只证明相应登录页的显示结果，不证明已登录聊天的滚动、键盘、VoiceOver 或真机行为。
 
-CI 另用 `capture-authenticated-preview.sh` 在临时工程、独立 Bundle ID 和模拟器中显示真实会话、聊天、设置视图，使用合成数据检查已绑定与未绑定布局。其产物统一标为 `ios-fixture-*`，另有 `fixture-preview-validation.json`，不能视为真实账号登录或 Telegram 联调结果。测试宿主不进入交付 IPA；脚本核对生产 UI 源码在截图前后保持一致。
+CI 另用 `capture-authenticated-preview.sh` 在临时工程、独立 Bundle ID 和模拟器中显示真实会话、聊天、设置视图，使用合成数据检查已绑定与未绑定布局，以及搜索结果、空状态、公开账号和消息上下文。其产物统一标为 `ios-fixture-*`，另有 `fixture-preview-validation.json`，不能视为真实账号登录或 Telegram 联调结果。测试宿主不进入交付 IPA；脚本核对生产 UI 源码在截图前后保持一致。
 
 ## 打开并运行
 

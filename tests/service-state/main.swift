@@ -92,3 +92,16 @@ let unpinnedChat = try JSONDecoder().decode(Chat.self, from: Data(#"{"id":"10","
 precondition(!unpinnedChat.isPinned, "false pin flag remains unpinned")
 print("PASS: 3 decoded chat pin metadata checks")
 
+let searchJSON = #"{"contacts":[{"id":"9007199254740991","display_name":"好友","username":null}],"chats":[],"messages":[],"has_more":true,"next_cursor":"opaque-cursor","partial":true}"#
+let decodedSearch = try JSONDecoder().decode(SearchReply.self, from: Data(searchJSON.utf8))
+precondition(decodedSearch.contacts[0].id == "9007199254740991", "search keeps precise numeric IDs as strings")
+precondition(decodedSearch.public_user == nil && decodedSearch.partial && decodedSearch.next_cursor == "opaque-cursor", "optional public result and partial cursor decode")
+let missingSearchContract = #"{"contacts":[],"chats":[],"messages":[]}"#
+precondition((try? JSONDecoder().decode(SearchReply.self, from: Data(missingSearchContract.utf8))) == nil, "search paging contract must be explicit")
+let searchChat = Chat(id: "10", title: "Fixture", last_message: "", unread_count: 0)
+let otherSearchChat = Chat(id: "11", title: "Other", last_message: "", unread_count: 0)
+let searchMessage = Message(id: "101", chat_id: "10", text: "Text", outgoing: false, date: 1, status: nil)
+precondition(SearchMessage(chat: searchChat, message: searchMessage).id != SearchMessage(chat: otherSearchChat, message: searchMessage).id,
+             "message hit identity includes chat to avoid cross-chat collisions")
+print("PASS: 4 decoded search contract checks")
+

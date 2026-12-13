@@ -168,6 +168,25 @@ struct ContactsReply: Decodable { let contacts: [Contact] }
 struct ContactAddReply: Decodable { let contact: Contact }
 struct ContactChatReply: Decodable { let chat: Chat }
 struct MessagesReply: Decodable { let messages: [Message]; let has_more: Bool }
+struct SearchMessage: Decodable, Identifiable {
+    let chat: Chat
+    let message: Message
+    var id: String { chat.id + ":" + message.id }
+}
+struct SearchReply: Decodable {
+    let contacts: [Contact]
+    let chats: [Chat]
+    let messages: [SearchMessage]
+    let public_user: Contact?
+    let has_more: Bool
+    let next_cursor: String?
+    let partial: Bool
+}
+struct SearchContextReply: Decodable {
+    let chat: Chat
+    let messages: [Message]
+    let message_id: String
+}
 struct OKReply: Decodable { let ok: Bool? }
 struct RegisterReply: Decodable { let user: PlatformUser }
 struct IOSUpdate: Decodable {

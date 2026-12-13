@@ -215,19 +215,15 @@ struct ChatListScreen: View {
     @EnvironmentObject private var store: SessionStore
     @Environment(\.scenePhase) private var scenePhase
     let openSettings: () -> Void
-    @State private var search = ""
+    @State private var showGlobalSearch = false
     @State private var unreadOnly = false
     @State private var pendingDeletion: Chat?
     @State private var confirmDeletion = false
     @State private var viewIsActive = false
     @State private var viewLifecycle = UUID()
-    @FocusState private var searching: Bool
     private var unreadChats: Int { store.chats.filter { $0.unread_count > 0 }.count }
     private var visibleChats: [Chat] {
-        let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
-        return store.chats.filter { chat in
-            (!unreadOnly || chat.unread_count > 0) && (query.isEmpty || chat.title.localizedCaseInsensitiveContains(query) || chat.last_message.localizedCaseInsensitiveContains(query))
-        }
+        store.chats.filter { !unreadOnly || $0.unread_count > 0 }
     }
 
     var body: some View {
@@ -258,25 +254,26 @@ struct ChatListScreen: View {
         } message: {
             Text("仅删除本期能够确认归属自己的消息，旧记录和归属不明的消息会保留。服务器尽量双向删除，不允许时仅删除我方；此操作不可撤回，不会删除好友。")
         }
+        .fullScreenCover(isPresented: $showGlobalSearch) {
+            AppNavigation { GlobalSearchScreen().environmentObject(store) }
+        }
         .onAppear { viewIsActive = true; viewLifecycle = UUID() }
         .onDisappear { viewIsActive = false; clearActions() }
-        .onChange(of: store.auth?.contentIdentity) { _ in clearActions() }
-        .onChange(of: scenePhase) { if $0 != .active { clearActions() } }
+        .onChange(of: store.auth?.contentIdentity) { _ in clearActions(); showGlobalSearch = false; store.clearSearch() }
+        .onChange(of: scenePhase) { if $0 != .active { clearActions(); showGlobalSearch = false; store.clearSearch() } }
     }
 
     private var chatList: some View {
         VStack(spacing: 0) {
             VStack(spacing: 12) {
-                HStack(spacing: 9) {
-                    Image(systemName: "magnifyingglass").foregroundColor(.secondary)
-                    TextField("搜索会话", text: $search).disableAutocorrection(true).focused($searching)
-                        .submitLabel(.search).onSubmit { searching = false }.accessibilityIdentifier("chats.search")
-                    if !search.isEmpty {
-                        Button { search = "" } label: { Image(systemName: "xmark.circle.fill").foregroundColor(.secondary) }
-                            .frame(width: 44, height: 44).accessibilityLabel("清除搜索")
-                    }
-                }.padding(.horizontal, 12).frame(minHeight: 44)
-                    .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 13))
+                Button { showGlobalSearch = true } label: {
+                    HStack(spacing: 9) {
+                        Image(systemName: "magnifyingglass")
+                        Text("搜索好友、会话和消息")
+                        Spacer()
+                    }.foregroundColor(.secondary).padding(.horizontal, 12).frame(minHeight: 44)
+                        .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 13))
+                }.buttonStyle(.plain).accessibilityIdentifier("chats.search")
                 HStack(spacing: 18) {
                     filter("全部", active: !unreadOnly) { unreadOnly = false }
                     filter(unreadChats > 0 ? "未读 \(unreadChats)" : "未读", active: unreadOnly) { unreadOnly = true }
@@ -292,7 +289,7 @@ struct ChatListScreen: View {
                 } else {
                     ForEach(visibleChats) { chat in
                         VStack(spacing: 0) {
-                            Button { searching = false; store.open(chat) } label: { ChatRow(chat: chat, changing: store.chatActionID == chat.id) }
+                            Button { store.open(chat) } label: { ChatRow(chat: chat, changing: store.chatActionID == chat.id) }
                                 .buttonStyle(ChatRowButtonStyle()).disabled(store.chatActionID != nil)
                             Divider().padding(.leading, 82)
                         }
@@ -313,7 +310,7 @@ struct ChatListScreen: View {
     }
     private func clearActions() {
         viewLifecycle = UUID()
-        search = ""; searching = false; pendingDeletion = nil; confirmDeletion = false
+        pendingDeletion = nil; confirmDeletion = false
         store.cancelChatAction()
     }
     private func changeChat(_ chat: Chat, pinned: Bool?) {
@@ -335,8 +332,8 @@ struct ChatListScreen: View {
                     .font(.system(size: 42, weight: .light)).foregroundColor(ChatTheme.accent)
                 Text(emptyTitle).font(.title3.weight(.semibold))
                 Text(emptyDetail).font(.subheadline).foregroundColor(.secondary).multilineTextAlignment(.center)
-                if !search.isEmpty || unreadOnly {
-                    Button("显示全部会话") { search = ""; unreadOnly = false }.frame(minHeight: 44)
+                if unreadOnly {
+                    Button("显示全部会话") { unreadOnly = false }.frame(minHeight: 44)
                 } else {
                     Button("刷新会话") { Task { await store.refreshChats() } }.frame(minHeight: 44).disabled(store.loadingChats)
                 }
@@ -344,12 +341,10 @@ struct ChatListScreen: View {
         }
     }
     private var emptyTitle: String {
-        if !search.isEmpty { return "没有找到会话" }
         if unreadOnly { return "没有未读会话" }
         return store.errorMessage != nil ? "暂时无法加载会话" : "还没有会话"
     }
     private var emptyDetail: String {
-        if !search.isEmpty { return "试试其他关键词，或查看全部会话。" }
         if unreadOnly { return "当前会话没有未读消息。" }
         if store.errorMessage != nil { return "检查网络后重试，已有账号状态会保留。" }
         return store.auth?.licenseKind == .timed
@@ -363,6 +358,223 @@ struct ChatListScreen: View {
                 Capsule().fill(active ? ChatTheme.accent : Color.clear).frame(height: 3)
             }.padding(.top, 8).frame(minWidth: 44, minHeight: 44)
         }.buttonStyle(.plain).accessibilityAddTraits(active ? .isSelected : [])
+    }
+}
+
+struct GlobalSearchScreen: View {
+    @EnvironmentObject private var store: SessionStore
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var query = ""
+    @State private var pendingPublicUser: Contact?
+    @State private var confirmAdd = false
+    @State private var active = false
+    @State private var lifecycle = UUID()
+    @FocusState private var queryFocused: Bool
+    private var hasResults: Bool {
+        !store.searchContacts.isEmpty || !store.searchChats.isEmpty || !store.searchMessages.isEmpty || store.searchPublicUser != nil
+    }
+    private var usernameCandidate: String? {
+        let value = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        return value.range(of: "^[A-Za-z][A-Za-z0-9_]{0,31}$", options: .regularExpression) != nil ? value : nil
+    }
+    var body: some View {
+        VStack(spacing: 0) {
+            if store.selectedSearchMessage != nil {
+                SearchContextScreen { if store.openSearchContextChat() { dismiss() } }
+            } else {
+                searchField
+                results
+            }
+        }
+        .background(ChatTheme.surface.ignoresSafeArea())
+        .navigationTitle(store.selectedSearchMessage == nil ? "搜索" : "消息上下文").navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .navigationBarLeading) {
+                if store.selectedSearchMessage != nil {
+                    Button { store.clearSearchContext() } label: { Label("搜索结果", systemImage: "chevron.left") }
+                }
+            }
+            ToolbarItem(placement: .navigationBarTrailing) { Button("取消") { close() } }
+        }
+        .confirmationDialog("添加这个 Telegram 好友？", isPresented: $confirmAdd, titleVisibility: .visible) {
+            Button("确认添加好友") {
+                guard let person = pendingPublicUser else { return }
+                pendingPublicUser = nil
+                perform { _ = await store.addSearchPublicContact(person) }
+            }
+            Button("取消", role: .cancel) { pendingPublicUser = nil }
+        } message: {
+            Text("将 \(pendingPublicUser?.display_name ?? "此用户")（@\(pendingPublicUser?.username ?? "")）添加到当前 Telegram 账号。不会自动发送消息或共享手机号。")
+        }
+        .onAppear { active = true; lifecycle = UUID(); query = store.searchQuery }
+        .task {
+            guard store.searchQuery.isEmpty else { return }
+            do { try await Task.sleep(nanoseconds: 150_000_000) } catch { return }
+            if active && query.isEmpty && scenePhase == .active && store.phase == .ready { queryFocused = true }
+        }
+        .onDisappear { active = false; lifecycle = UUID(); query = ""; queryFocused = false; store.clearSearch() }
+        .onChange(of: query) { store.updateSearchQuery($0) }
+        .onChange(of: store.auth?.contentIdentity) { _ in close() }
+        .onChange(of: store.phase) { if $0 != .ready { close() } }
+        .onChange(of: scenePhase) { if $0 != .active { close() } }
+    }
+    private var searchField: some View {
+        HStack(spacing: 9) {
+            Image(systemName: "magnifyingglass").foregroundColor(.secondary)
+            TextField("好友、会话和历史消息", text: $query)
+                .textInputAutocapitalization(.never).disableAutocorrection(true).focused($queryFocused)
+                .submitLabel(.search).onSubmit { queryFocused = false; perform { await store.retrySearch() } }
+                .accessibilityIdentifier("search.query")
+            if !query.isEmpty {
+                Button { query = "" } label: { Image(systemName: "xmark.circle.fill").foregroundColor(.secondary) }
+                    .frame(width: 44, height: 44).accessibilityLabel("清除搜索")
+            }
+        }.padding(.horizontal, 12).frame(minHeight: 44)
+            .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 13))
+            .padding(.horizontal, 16).padding(.vertical, 10)
+    }
+    private var results: some View {
+        List {
+            if let username = usernameCandidate {
+                Section {
+                    Button { query = "@" + username; queryFocused = false } label: {
+                        Label("查找 @" + username, systemImage: "at")
+                    }.frame(minHeight: 36)
+                } footer: { Text("按公开用户名精确查找个人账号，添加前需要确认。") }
+            }
+            if let error = store.searchErrorMessage {
+                Section {
+                    Label(error, systemImage: "exclamationmark.circle").font(.subheadline).foregroundColor(.red)
+                    Button("重试搜索") { perform { await store.retrySearch() } }.disabled(store.loadingSearch)
+                }
+            }
+            if store.searchPartial {
+                Section { Label("部分来源暂时不可用，结果可能不完整。可稍后重试或缩小搜索范围。", systemImage: "info.circle").font(.footnote).foregroundColor(.secondary) }
+            }
+            if let notice = store.searchNotice { Section { Text(notice).font(.footnote).foregroundColor(.secondary) } }
+            if let person = store.searchPublicUser {
+                Section {
+                    HStack(spacing: 12) {
+                        Avatar(title: person.display_name, size: 44)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(person.display_name).font(.headline)
+                            Text("@" + (person.username ?? "")).font(.subheadline).foregroundColor(.secondary)
+                        }.frame(maxWidth: .infinity, alignment: .leading)
+                        if store.searchActionID == person.id { ProgressView() }
+                        else { Button("添加") { pendingPublicUser = person; confirmAdd = true }.frame(minHeight: 44) }
+                    }.disabled(store.searchActionID != nil)
+                } header: { Text("公开用户名") }
+            }
+            if !store.searchContacts.isEmpty {
+                Section {
+                    ForEach(store.searchContacts) { person in
+                        Button { queryFocused = false; perform { if await store.openSearchContact(person) { dismiss() } } } label: {
+                            ContactRow(contact: person, opening: store.searchActionID == person.id)
+                        }.buttonStyle(.plain).listRowInsets(EdgeInsets()).disabled(store.searchActionID != nil)
+                    }
+                } header: { Text("好友") }
+            }
+            if !store.searchChats.isEmpty {
+                Section {
+                    ForEach(store.searchChats) { chat in
+                        Button { queryFocused = false; if store.openSearchChat(chat) { dismiss() } } label: { ChatRow(chat: chat) }
+                            .buttonStyle(.plain).listRowInsets(EdgeInsets()).disabled(store.searchActionID != nil)
+                    }
+                } header: { Text("会话") }
+            }
+            if !store.searchMessages.isEmpty {
+                Section {
+                    ForEach(store.searchMessages) { hit in
+                        Button { queryFocused = false; perform { await store.loadSearchContext(hit) } } label: {
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack {
+                                    Text(hit.chat.title).font(.subheadline.weight(.semibold)).foregroundColor(.primary).lineLimit(1)
+                                    Spacer(minLength: 8)
+                                    Text(Date(timeIntervalSince1970: hit.message.date).formatted(date: .abbreviated, time: .shortened))
+                                        .font(.caption).foregroundColor(.secondary)
+                                }
+                                Text(excerpt(hit.message.text)).font(.subheadline).foregroundColor(.primary).lineLimit(3)
+                            }.padding(.vertical, 6).frame(maxWidth: .infinity, alignment: .leading)
+                        }.buttonStyle(.plain).accessibilityHint("查看这条消息的上下文")
+                    }
+                } header: { Text("历史消息") }
+            }
+            if store.loadingSearch {
+                Section { HStack { Spacer(); ProgressView("正在搜索…"); Spacer() }.padding(.vertical, 16) }
+            } else if !hasResults && store.searchErrorMessage == nil {
+                Section {
+                    VStack(spacing: 12) {
+                        Image(systemName: "magnifyingglass").font(.system(size: 34, weight: .light)).foregroundColor(ChatTheme.accent)
+                        Text(store.searchQuery.isEmpty ? "搜索好友、会话和消息" : store.searchHasMore ? "本页没有匹配" : "没有找到结果").font(.headline)
+                        Text(store.searchQuery.isEmpty ? "输入关键词搜索当前账号范围，或输入 @用户名 查找新好友。" : store.searchHasMore ? "可继续搜索，查看更多结果。" : "试试其他关键词，或输入完整的 @用户名。")
+                            .font(.subheadline).foregroundColor(.secondary).multilineTextAlignment(.center)
+                    }.frame(maxWidth: .infinity).padding(.vertical, 44)
+                }.listRowBackground(Color.clear)
+            }
+            if store.searchHasMore {
+                Section { Button("查看更多结果") { perform { await store.loadMoreSearch() } }.frame(maxWidth: .infinity, minHeight: 44).disabled(store.loadingSearch) }
+            }
+        }.listStyle(.insetGrouped).dismissKeyboardOnScroll()
+    }
+    private func perform(_ operation: @escaping @MainActor () async -> Void) {
+        let current = lifecycle, identity = store.auth?.contentIdentity
+        Task {
+            guard active, current == lifecycle, scenePhase == .active, identity != nil,
+                  identity == store.auth?.contentIdentity, store.phase == .ready else { return }
+            await operation()
+        }
+    }
+    private func excerpt(_ text: String) -> String {
+        let terms = query.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        let matches = terms.compactMap { text.range(of: $0, options: [.caseInsensitive, .diacriticInsensitive]) }
+        guard let match = matches.min(by: { $0.lowerBound < $1.lowerBound }) else {
+            return String(text.prefix(180)) + (text.count > 180 ? "…" : "")
+        }
+        let start = text[..<match.lowerBound].suffix(28).startIndex
+        let end = text.index(match.upperBound, offsetBy: 84, limitedBy: text.endIndex) ?? text.endIndex
+        return (start > text.startIndex ? "…" : "") + String(text[start..<end]) + (end < text.endIndex ? "…" : "")
+    }
+    private func close() {
+        active = false; lifecycle = UUID(); query = ""; queryFocused = false
+        pendingPublicUser = nil; confirmAdd = false; store.clearSearch(); dismiss()
+    }
+}
+
+private struct SearchContextScreen: View {
+    @EnvironmentObject private var store: SessionStore
+    let enterChat: () -> Void
+    var body: some View {
+        VStack(spacing: 0) {
+            Text(store.selectedSearchMessage?.chat.title ?? "消息上下文").font(.headline).padding(12)
+            if store.loadingSearchContext {
+                Spacer(); ProgressView("正在加载上下文…"); Spacer()
+            } else if let error = store.searchContextError {
+                Spacer()
+                Text(error).foregroundColor(.secondary).multilineTextAlignment(.center).padding()
+                Button("重试") { if let hit = store.selectedSearchMessage { Task { await store.loadSearchContext(hit) } } }.frame(minHeight: 44)
+                Spacer()
+            } else if let context = store.searchContext {
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(spacing: 12) {
+                            ForEach(context.messages) { message in
+                                VStack(alignment: .leading, spacing: 6) {
+                                    if message.id == context.message_id {
+                                        Label("搜索命中", systemImage: "magnifyingglass").font(.caption.weight(.semibold)).foregroundColor(ChatTheme.accent)
+                                    }
+                                    MessageBubble(message: message)
+                                }.padding(8)
+                                    .background(message.id == context.message_id ? ChatTheme.accent.opacity(0.13) : Color.clear, in: RoundedRectangle(cornerRadius: 20))
+                                    .overlay(RoundedRectangle(cornerRadius: 20).stroke(message.id == context.message_id ? ChatTheme.accent : Color.clear, lineWidth: 1.5))
+                                    .id(message.id)
+                            }
+                        }.padding(12)
+                    }.onAppear { proxy.scrollTo(context.message_id, anchor: .center) }
+                }.background(ChatTheme.chatCanvas)
+                Button("进入会话", action: enterChat).buttonStyle(ChatPrimaryButtonStyle()).padding(16)
+            } else { Spacer() }
+        }
     }
 }
 
@@ -948,7 +1160,7 @@ struct AccountScreen: View {
                 } header: { Text("服务状态") }
             }
             Section {
-                settingsValue("当前版本", symbol: "app.badge", value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.4.1")
+                settingsValue("当前版本", symbol: "app.badge", value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.4.2")
                 Button {
                     checkingUpdate = true
                     Task { await store.checkUpdate(); checkingUpdate = false }

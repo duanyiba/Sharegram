@@ -21,6 +21,21 @@ import SwiftUI
     @Published var renewingLicense = false
     @Published var renewalMessage: String?
     @Published var chatActionID: String?
+    @Published var searchQuery = ""
+    @Published var searchContacts: [Contact] = []
+    @Published var searchChats: [Chat] = []
+    @Published var searchMessages: [SearchMessage] = []
+    @Published var searchPublicUser: Contact?
+    @Published var loadingSearch = false
+    @Published var searchErrorMessage: String?
+    @Published var searchNotice: String?
+    @Published var searchPartial = false
+    @Published var searchHasMore = false
+    @Published var searchActionID: String?
+    @Published var selectedSearchMessage: SearchMessage?
+    @Published var searchContext: SearchContextReply?
+    @Published var loadingSearchContext = false
+    @Published var searchContextError: String?
     @Published var installURL: URL?
     @Published var updateDescription = ""
     private var api: APIClient?
@@ -48,6 +63,12 @@ import SwiftUI
     private var expiryValidationRequest: UUID?
     private var authorizationRevision = 0
     private var chatActionRequest: UUID?
+    private var searchGeneration = UUID()
+    private var searchRequest: UUID?
+    private var searchTask: Task<Void, Never>?
+    private var searchCursor: String?
+    private var searchActionRequest: UUID?
+    private var searchContextRequest: UUID?
 
     var remainingLicenseSeconds: TimeInterval? {
         guard auth?.user?.account_id != nil else { return nil }
@@ -215,6 +236,7 @@ import SwiftUI
         // Hide content while confirming whether another device extended this lease.
         // No content request is permitted against the elapsed local deadline.
         phase = .validating
+        clearSearch()
         defer { if expiryValidationRequest == requestID { expiryValidationRequest = nil } }
         do {
             let reply: AuthReply = try await client.request("v1/auth", token: requestToken)
@@ -298,6 +320,7 @@ import SwiftUI
         guard let api = api, let requestToken = token else { throw CancellationError() }
         let chatRequest = path == "v1/chats" || path.hasPrefix("v1/chats/")
             || path == "v1/contacts" || path.hasPrefix("v1/contacts/")
+            || path == "v1/search" || path.hasPrefix("v1/search/")
         if chatRequest && (phase != .ready || auth?.canChat != true) { throw CancellationError() }
         let requestEpoch = epoch, revision = authorizationRevision
         do {
@@ -318,6 +341,7 @@ import SwiftUI
 
     func open(_ selected: Chat) {
         guard phase == .ready, auth?.canChat == true else { return }
+        clearSearch()
         chatSelection = UUID()
         resumeChatID = nil; messagesRequest = nil; loadingMessages = false; errorMessage = nil
         chat = selected; messages = []; messageLimit = 50; visibleIDs = []; sentReadIDs = []
@@ -397,6 +421,173 @@ import SwiftUI
             return false
         }
     }
+    // Search is transient, scoped to the current lease, and never written to disk.
+    func updateSearchQuery(_ input: String) {
+        let query = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard query != searchQuery else { return }
+        clearSearch()
+        guard foreground, phase == .ready, auth?.canChat == true, !isExpired() else { return }
+        searchQuery = query
+        guard !query.isEmpty else { return }
+        guard query.count <= 100 else { searchErrorMessage = "搜索内容最多为 100 个字符。"; return }
+        let generation = searchGeneration
+        loadingSearch = true
+        searchTask = Task { [weak self] in
+            do { try await Task.sleep(nanoseconds: 350_000_000) } catch { return }
+            guard let self = self, generation == self.searchGeneration else { return }
+            await self.fetchSearch(nextPage: false)
+        }
+    }
+    func retrySearch() async {
+        guard foreground, phase == .ready, auth?.canChat == true, !isExpired(),
+              !searchQuery.isEmpty, searchQuery.count <= 100 else { return }
+        searchTask?.cancel(); searchTask = nil
+        searchGeneration = UUID(); searchRequest = nil
+        searchContacts = []; searchChats = []; searchMessages = []; searchPublicUser = nil
+        searchCursor = nil; searchHasMore = false; searchPartial = false; searchNotice = nil
+        clearSearchContext(); searchActionRequest = nil; searchActionID = nil
+        await fetchSearch(nextPage: false)
+    }
+    func loadMoreSearch() async {
+        guard !loadingSearch, searchHasMore, searchCursor != nil else { return }
+        await fetchSearch(nextPage: true)
+    }
+    private func fetchSearch(nextPage: Bool) async {
+        guard foreground, phase == .ready, let identity = auth?.contentIdentity, !isExpired(),
+              !searchQuery.isEmpty, searchQuery.count <= 100 else { return }
+        let generation = searchGeneration, requestEpoch = epoch, requestID = UUID(), query = searchQuery
+        let cursor = nextPage ? searchCursor : nil
+        if nextPage && cursor == nil { return }
+        searchRequest = requestID; loadingSearch = true; searchErrorMessage = nil
+        defer { if searchRequest == requestID { searchRequest = nil; loadingSearch = false } }
+        do {
+            var body: [String: Any] = ["query": query]
+            if let cursor = cursor { body["cursor"] = cursor }
+            let result: SearchReply = try await authorized("v1/search", method: "POST", body: body)
+            guard currentSearch(generation, epoch: requestEpoch, identity: identity), searchRequest == requestID else { return }
+            guard result.contacts.allSatisfy({ validContactID($0.id) }),
+                  result.chats.allSatisfy({ (try? chatPath($0.id)) != nil }),
+                  result.messages.allSatisfy({ $0.chat.id == $0.message.chat_id && validMessageID($0.message.id) && (try? chatPath($0.chat.id)) != nil }) else {
+                throw APIError(status: 0, message: "搜索结果无法确认，请刷新后重试。")
+            }
+            if let person = result.public_user {
+                guard query.hasPrefix("@"), validContactID(person.id),
+                      person.username?.lowercased() == String(query.dropFirst()).lowercased() else {
+                    throw APIError(status: 0, message: "公开用户名结果无法确认，请重新查找。")
+                }
+            }
+            searchContacts = uniqueSearchItems((nextPage ? searchContacts : []) + result.contacts)
+            searchChats = uniqueSearchItems((nextPage ? searchChats : []) + result.chats)
+            searchMessages = uniqueSearchItems((nextPage ? searchMessages : []) + result.messages)
+            if !nextPage { searchPublicUser = result.public_user }
+            let next = result.next_cursor.flatMap { $0.isEmpty ? nil : $0 }
+            let validNext = result.has_more && next != nil && next != cursor
+            searchCursor = validNext ? next : nil; searchHasMore = validNext
+            searchPartial = (nextPage && searchPartial) || result.partial || (result.has_more && !validNext)
+        } catch {
+            guard currentSearch(generation, epoch: requestEpoch, identity: identity), searchRequest == requestID,
+                  !(error is CancellationError), (error as? URLError)?.code != .cancelled else { return }
+            searchErrorMessage = (error as? APIError)?.status == 404
+                ? "服务器尚未支持全局搜索，请联系管理员更新服务端。" : error.localizedDescription
+        }
+    }
+    private func uniqueSearchItems<T: Identifiable>(_ items: [T]) -> [T] {
+        var seen = Set<T.ID>()
+        return items.filter { seen.insert($0.id).inserted }
+    }
+    private func currentSearch(_ generation: UUID, epoch requestEpoch: Int, identity: ContentIdentity) -> Bool {
+        generation == searchGeneration && requestEpoch == epoch && foreground && phase == .ready
+            && !isExpired() && auth?.contentIdentity == identity
+    }
+    private func validContactID(_ id: String) -> Bool { id.range(of: "^[1-9][0-9]{0,15}$", options: .regularExpression) != nil }
+    private func validMessageID(_ id: String) -> Bool { id.range(of: "^[1-9][0-9]{0,18}$", options: .regularExpression) != nil }
+    func clearSearch() {
+        searchTask?.cancel(); searchTask = nil
+        searchGeneration = UUID(); searchRequest = nil; searchCursor = nil
+        searchQuery = ""; searchContacts = []; searchChats = []; searchMessages = []; searchPublicUser = nil
+        loadingSearch = false; searchHasMore = false; searchPartial = false; searchErrorMessage = nil; searchNotice = nil
+        searchActionRequest = nil; searchActionID = nil
+        clearSearchContext()
+    }
+    func clearSearchContext() {
+        searchContextRequest = nil; selectedSearchMessage = nil; searchContext = nil
+        loadingSearchContext = false; searchContextError = nil
+    }
+    func openSearchChat(_ selected: Chat) -> Bool {
+        guard foreground, phase == .ready, auth?.canChat == true, !isExpired(),
+              searchChats.contains(where: { $0.id == selected.id }) else { return false }
+        open(selected); return true
+    }
+    func openSearchContact(_ selected: Contact) async -> Bool {
+        guard foreground, phase == .ready, let identity = auth?.contentIdentity, !isExpired(),
+              searchActionID == nil, validContactID(selected.id),
+              searchContacts.contains(where: { $0.id == selected.id }) else { return false }
+        let generation = searchGeneration, requestEpoch = epoch, requestID = UUID(), selection = chatSelection
+        searchActionRequest = requestID; searchActionID = selected.id; searchErrorMessage = nil
+        defer { if searchActionRequest == requestID { searchActionRequest = nil; searchActionID = nil } }
+        do {
+            let result: ContactChatReply = try await authorized("v1/contacts/" + selected.id + "/chat", method: "POST", body: [:])
+            guard currentSearch(generation, epoch: requestEpoch, identity: identity), searchActionRequest == requestID,
+                  selection == chatSelection else { return false }
+            _ = try chatPath(result.chat.id)
+            open(result.chat); return true
+        } catch {
+            guard currentSearch(generation, epoch: requestEpoch, identity: identity), searchActionRequest == requestID,
+                  !(error is CancellationError), (error as? URLError)?.code != .cancelled else { return false }
+            searchErrorMessage = error.localizedDescription; return false
+        }
+    }
+    func addSearchPublicContact(_ selected: Contact) async -> Bool {
+        guard foreground, phase == .ready, let identity = auth?.contentIdentity, !isExpired(),
+              searchActionID == nil, searchPublicUser?.id == selected.id, let username = selected.username,
+              searchQuery.lowercased() == "@" + username.lowercased(), validContactID(selected.id) else { return false }
+        let generation = searchGeneration, requestEpoch = epoch, requestID = UUID()
+        searchActionRequest = requestID; searchActionID = selected.id; searchErrorMessage = nil; searchNotice = nil
+        defer { if searchActionRequest == requestID { searchActionRequest = nil; searchActionID = nil } }
+        do {
+            let result: ContactAddReply = try await authorized("v1/contacts", method: "POST",
+                body: ["username": "@" + username, "expected_user_id": selected.id])
+            guard currentSearch(generation, epoch: requestEpoch, identity: identity), searchActionRequest == requestID else { return false }
+            guard result.contact.id == selected.id else { throw APIError(status: 0, message: "用户名对应的账号已变化，请重新查找并确认。") }
+            contactsRequest = nil; loadingContacts = false
+            contacts = uniqueSearchItems(contacts + [result.contact])
+            searchContacts = uniqueSearchItems(searchContacts + [result.contact]); searchPublicUser = nil
+            searchNotice = "已添加好友，尚未发送消息。"
+            return true
+        } catch {
+            guard currentSearch(generation, epoch: requestEpoch, identity: identity), searchActionRequest == requestID,
+                  !(error is CancellationError), (error as? URLError)?.code != .cancelled else { return false }
+            searchErrorMessage = error.localizedDescription; return false
+        }
+    }
+    func loadSearchContext(_ selected: SearchMessage) async {
+        guard foreground, phase == .ready, let identity = auth?.contentIdentity, !isExpired(),
+              searchMessages.contains(where: { $0.id == selected.id }), validMessageID(selected.message.id) else { return }
+        let generation = searchGeneration, requestEpoch = epoch, requestID = UUID()
+        selectedSearchMessage = selected; searchContext = nil; searchContextError = nil
+        searchContextRequest = requestID; loadingSearchContext = true
+        defer { if searchContextRequest == requestID { searchContextRequest = nil; loadingSearchContext = false } }
+        do {
+            let result: SearchContextReply = try await authorized("v1/search/context", method: "POST",
+                body: ["chat_id": selected.chat.id, "message_id": selected.message.id])
+            guard currentSearch(generation, epoch: requestEpoch, identity: identity), searchContextRequest == requestID else { return }
+            guard result.chat.id == selected.chat.id, result.message_id == selected.message.id,
+                  result.messages.contains(where: { $0.id == result.message_id }),
+                  result.messages.allSatisfy({ $0.chat_id == result.chat.id && validMessageID($0.id) }) else {
+                throw APIError(status: 0, message: "这条消息的上下文无法确认，可能已被删除或不再可用。")
+            }
+            searchContext = result
+        } catch {
+            guard currentSearch(generation, epoch: requestEpoch, identity: identity), searchContextRequest == requestID,
+                  !(error is CancellationError), (error as? URLError)?.code != .cancelled else { return }
+            searchContextError = error.localizedDescription
+        }
+    }
+    func openSearchContextChat() -> Bool {
+        guard foreground, phase == .ready, auth?.canChat == true, !isExpired(), let context = searchContext,
+              selectedSearchMessage?.chat.id == context.chat.id else { return false }
+        open(context.chat); return true
+    }
     func refreshContacts() async {
         guard foreground, phase == .ready, auth?.canChat == true, !loadingContacts else { return }
         let requestID = UUID(), requestEpoch = epoch
@@ -464,6 +655,7 @@ import SwiftUI
         contactAddingRequest = nil; addingContact = false
     }
     private func clearContactContent() {
+        clearSearch()
         contacts = []; loadingContacts = false; contactsRequest = nil; contactsErrorMessage = nil
         cancelContactOpening()
         cancelContactAdding()

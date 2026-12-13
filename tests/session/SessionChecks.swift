@@ -56,6 +56,28 @@ import Foundation
     static var failContactAdd = false
     static var addedUsernames: [String] = []
     static var sendRequestIDs: [String] = []
+    static var searchRequests: [[String: String]] = []
+    static var searchOverride: Data?
+    static var contextOverride: Data?
+    static var holdNextSearch = false
+    static var heldSearch: CheckedContinuation<Data, Error>?
+    static var heldSearchData: Data?
+    static var holdNextContext = false
+    static var heldContext: CheckedContinuation<Data, Error>?
+    static var expectedAddedIDs: [String] = []
+    static func searchData(_ query: String, cursor: String? = nil) -> Data {
+        let person: [String: Any] = ["id":"7", "display_name":"Contact " + query, "username":"test_contact"]
+        let chat: [String: Any] = ["id":"10", "title":"Search " + query, "last_message":"Found", "unread_count":0]
+        var result: [String: Any] = ["contacts":[person], "chats":[chat],
+            "messages":[["chat":chat,"message":["id":cursor == nil ? "101" : "102", "chat_id":"10", "text":query, "outgoing":false, "date":1]]],
+            "has_more":cursor == nil, "next_cursor":cursor == nil ? "page-2" : NSNull(), "partial":false, "public_user":NSNull()]
+        if cursor != nil { result["contacts"] = [person,["id":"8","display_name":"Second contact","username":"second_contact"]] }
+        if query == "@new_friend" { result["public_user"] = ["id":"9", "display_name":"New friend", "username":"new_friend"] }
+        return json(result)
+    }
+    static var context: Data { json(["chat":["id":"10","title":"Context","last_message":"","unread_count":0],
+        "messages":[["id":"100","chat_id":"10","text":"Before","outgoing":true,"date":0],
+                    ["id":"101","chat_id":"10","text":"Target","outgoing":false,"date":1]],"message_id":"101"]) }
     static var addedContact: Data { json(["contact":["id":"7", "display_name":"Contact test", "username":"test_contact"]]) }
     static var contacts: Data { json(["contacts":[["id":"7", "display_name":"Contact test", "username":"test_contact"]]]) }
     static var contactChat: Data { json(["chat":["id":"10", "title":"Contact test", "last_message":"", "unread_count":0]]) }
@@ -121,20 +143,38 @@ import Foundation
                 Self.holdNextChats = false
                 data = try await withCheckedThrowingContinuation { Self.heldChats = $0 }
             } else { data = Self.chats }
+        } else if path == "v1/search" {
+            precondition(method == "POST" && body?["query"] is String && (1...2).contains(body?.count ?? 0))
+            let query = body?["query"] as! String, cursor = body?["cursor"] as? String
+            Self.searchRequests.append(["query":query,"cursor":cursor ?? ""])
+            let reply = Self.searchOverride ?? Self.searchData(query, cursor: cursor)
+            if Self.holdNextSearch {
+                Self.holdNextSearch = false; Self.heldSearchData = reply
+                data = try await withCheckedThrowingContinuation { Self.heldSearch = $0 }
+            } else { data = reply }
+        } else if path == "v1/search/context" {
+            precondition(method == "POST" && body?.count == 2 && body?["chat_id"] as? String == "10" && body?["message_id"] as? String == "101")
+            if Self.holdNextContext {
+                Self.holdNextContext = false
+                data = try await withCheckedThrowingContinuation { Self.heldContext = $0 }
+            } else { data = Self.contextOverride ?? Self.context }
         } else if path == "v1/contacts" && method == "POST" {
-            precondition(body?.count == 1 && body?["username"] is String)
+            precondition((1...2).contains(body?.count ?? 0) && body?["username"] is String)
             Self.addedUsernames.append(body?["username"] as! String)
+            if let expected = body?["expected_user_id"] as? String { Self.expectedAddedIDs.append(expected) }
             if Self.failContactAdd { throw URLError(.notConnectedToInternet) }
             if Self.holdNextContactAdd {
                 Self.holdNextContactAdd = false
                 data = try await withCheckedThrowingContinuation { Self.heldContactAdd = $0 }
+            } else if let expected = body?["expected_user_id"] as? String {
+                data = Self.json(["contact":["id":expected,"display_name":"New friend","username":"new_friend"]])
             } else { data = Self.addedContact }
         } else if path == "v1/contacts" {
             if Self.holdNextContacts {
                 Self.holdNextContacts = false
                 data = try await withCheckedThrowingContinuation { Self.heldContacts = $0 }
             } else { data = Self.contacts }
-        } else if path == "v1/contacts/7/chat" {
+        } else if ["v1/contacts/7/chat", "v1/contacts/8/chat", "v1/contacts/9/chat"].contains(path) {
             precondition(method == "POST" && body?.isEmpty == true)
             if Self.holdNextContactOpen {
                 Self.holdNextContactOpen = false
@@ -686,6 +726,7 @@ import Foundation
         APIClient.fixedExpiry = nil; APIClient.shortExpiryDeadline = nil
         APIClient.licenseKind = "exclusive"; APIClient.contentPolicy = "telegram_full"
 
+        await searchChecks(store)
         APIClient.shortExpiry = true
         await store.login(username: "tester", password: "isolated-password", register: false)
         await eventually("automatic expiry") { store.phase == .signedOut }
