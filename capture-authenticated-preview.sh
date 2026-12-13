@@ -186,6 +186,32 @@ xcodebuild build -project "$build_root/FixtureProject/BridgeChat.xcodeproj" -sch
   PRODUCT_BUNDLE_IDENTIFIER=app.bridgechat.ios.preview ARCHS="$(uname -m)" ONLY_ACTIVE_ARCH=YES \
   > "$build_root/fixture-build.log" 2>&1
 
+# simctl launch can return before the first rendered SwiftUI frame. Ignore
+# the status bar and home indicator and require real high-contrast content.
+cat > "$build_root/FrameCheck.swift" <<'SWIFT'
+import Foundation
+import CoreGraphics
+import ImageIO
+let url = URL(fileURLWithPath: CommandLine.arguments[1])
+guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+      let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else { exit(1) }
+let width = 360, height = 720
+guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+                              space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+      let buffer = context.data?.assumingMemoryBound(to: UInt8.self) else { exit(1) }
+context.draw(image, in: CGRect(x: 0, y: 0, width: CGFloat(width), height: CGFloat(height)))
+var ink = 0, paper = 0, accent = 0
+for pixel in (width * 86)..<(width * 634) {
+    let i = pixel * 4
+    let low = min(buffer[i],buffer[i+1],buffer[i+2])
+    let high = max(buffer[i],buffer[i+1],buffer[i+2])
+    if high < 135 { ink += 1 }
+    if low > 175 { paper += 1 }
+    if high - low > 84 { accent += 1 }
+}
+guard ink >= 55, paper >= 55, accent >= 60 else { exit(1) }
+SWIFT
+xcrun swiftc "$build_root/FrameCheck.swift" -o "$build_root/frame-check"
 device_type="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["standard"]["device_type"])' "$build_root/simulator-selection.json")"
 runtime="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["standard"]["runtime"])' "$build_root/simulator-selection.json")"
 device="$(xcrun simctl create "BridgeChat-fixture-$$" "$device_type" "$runtime")"
@@ -205,9 +231,22 @@ capture_fixture() {
   xcrun simctl terminate "$device" app.bridgechat.ios.preview >/dev/null 2>&1 || true
   SIMCTL_CHILD_BRIDGECHAT_FIXTURE_SCREEN="$screen" xcrun simctl launch "$device" app.bridgechat.ios.preview -AppleLanguages '(zh-Hans)' -AppleLocale zh_CN || return 1
   sleep 3
-  xcrun simctl io "$device" screenshot --display=1 "$build_root/fixture-$screen.png" || return 1
-  [[ -s "$build_root/fixture-$screen.png" ]] || return 1
-  cp "$build_root/fixture-$screen.png" "$artifact_dir/ios-fixture-$screen.png"
+  local attempt first=0
+  for attempt in 1 2 3 4 5 6 7 8; do
+    xcrun simctl io "$device" screenshot --display=1 "$build_root/fixture-$screen.png" || return 1
+    if "$build_root/frame-check" "$build_root/fixture-$screen.png"; then
+      if [[ "$first" == 1 ]]; then
+        cp "$build_root/fixture-$screen.png" "$artifact_dir/ios-fixture-$screen.png" || return 1
+        return 0
+      fi
+      first=1
+    else
+      first=0
+    fi
+    sleep 1
+  done
+  echo "No stable frame for $screen" >&2
+  return 1
 }
 prepare_preview
 recoveries=0

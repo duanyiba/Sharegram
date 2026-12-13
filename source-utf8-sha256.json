@@ -14,7 +14,7 @@
   "ExportOptions.plist.example": "8ccb221c30e2bf34b18d29eb3b79e3610f40cf2d22275fd30bbc4b509813ab2d",
   "README.md": "14b22e8aa052e0fd2bd4088023d9a41b681bfb5d80bec2a0f29c21b28ab0cb21",
   "build-unsigned.sh": "4b0c31c5f516ce34f72c7a152d9dfa0ea666363102d1e7a607317d1728f362c8",
-  "capture-authenticated-preview.sh": "e0a08fe73c48f5472c10ecb1d2f30efbfac25605b91e2e3c32adf53d40ac2415",
+  "capture-authenticated-preview.sh": "a7e3c637d0cf60c19b4ee7e77f78f68c7eacfd827bab5557580250e5bd07d686",
   "capture-preview.sh": "befe026b84d2bebabc47161f9d413a11d07690dae824582b27187de9a083c1e3",
   "macbuild.sh": "8c7b3ced17ba1b5069d583a12b22e1da0c5cbe23615b17589a96fd0c11376161",
   "tests/service-state/main.swift": "7a5c2e5fad9c218838656123c14d5e6c528f77e0c337d71b24809eacf4abea1e",
