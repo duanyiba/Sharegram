@@ -1,6 +1,8 @@
 # BridgeChat iOS 用户客户端
 
-原生 SwiftUI 工程，目标 iOS 15 或更高，Bundle ID 为 `app.bridgechat.ios`，版本 `0.4.3`，Build `15`。iOS 26 及以上采用原生 Liquid Glass，旧版 iOS 使用兼容外观。用户接口固定为 `http://203.91.74.14:9979`，不提供地址填写或切换入口。提供用户注册、登录、卡密绑定、好友列表、会话和文字聊天；没有后台管理界面，也不要求手机端输入 Telegram 手机号、验证码或两步验证密码。
+原生 SwiftUI 工程，目标 iOS 15 或更高，Bundle ID 为 `app.bridgechat.ios`，版本 `0.4.4`，Build `16`。iOS 26 及以上采用原生 Liquid Glass，旧版 iOS 使用兼容外观。用户接口固定为 `http://203.91.74.14:9979`，不提供地址填写或切换入口。提供用户注册、登录、卡密绑定、好友列表、会话和文字聊天；没有后台管理界面，也不要求手机端输入 Telegram 手机号、验证码或两步验证密码。
+
+专属卡可从简介和消息里的 Telegram 链接打开可访问的群聊与只读频道。加入群组和频道前需要确认。长按消息可选引用回复，在群聊输入 @ 选择可见成员。好友页定期刷新上线状态，使用 Telegram 允许的精度。图片及文件按需加载，单个文件上限 20 MiB，受保护内容无法下载。投票只展示内容。
 
 绑定失败仅由发起绑定的设置页面弹窗说明。私聊标题和好友行可打开资料页，展示 Telegram 对该账号可见的头像、昵称、用户名及简介。头像不可用时显示首字。图片只在当前内容范围内短暂缓存。聊天中可选择并发送静态贴纸，文字草稿仍会保留。Telegram 有明确回执时，外发消息显示已读或未读，回执未知时保留发送状态。
 
@@ -25,7 +27,7 @@
 
 此工程提供两种构建入口：GitHub Actions / Mac 上生成**未签名真机 IPA**，以及自行配置证书后导出已签名 IPA。未签名产物需要你使用自己的证书及匹配的描述文件签名后才能安装。构建成功与否以 Actions 的实际运行和产物校验结果为准；真机功能仍需安装后验收。
 
-0.4.3 的验证结果以对应 Actions 运行的 `build-environment.json`、`ipa-validation.json`、`preview-validation.json` 和截图为准。配置升级不代表已经完成云端编译、证书签名或真机安装；旧版本的构建结果不能用于证明本版通过。
+0.4.4 的验证结果以对应 Actions 运行的 `build-environment.json`、`ipa-validation.json`、`preview-validation.json` 和截图为准。配置升级不代表已经完成云端编译、证书签名或真机安装；旧版本的构建结果不能用于证明本版通过。
 
 ## GitHub Actions 生成未签名 IPA
 
@@ -33,7 +35,7 @@
 
 1. 推送工程到 `main`，或在 Actions → **Build unsigned iOS IPA** 中选择 **Run workflow**。
 2. 等待任务成功，在运行页面下载 `BridgeChat-iOS-unsigned-运行序号-尝试次数` artifact（首次构建的名称没有尝试次数后缀）。
-3. 解压 artifact，获得 `BridgeChat-0.4.3-unsigned.ipa`、SHA-256、IPA 校验报告、实际 Xcode/SDK/运行器记录，以及四种中文登录页截图和 OCR 结果。
+3. 解压 artifact，获得 `BridgeChat-0.4.4-unsigned.ipa`、SHA-256、IPA 校验报告、实际 Xcode/SDK/运行器记录，以及四种中文登录页截图和 OCR 结果。
 4. 使用自己的签名工具对 IPA 签名，并配置匹配 Bundle ID 的描述文件，然后安装。
 
 `build-unsigned.sh` 使用 Release、iPhoneOS SDK、`arm64` 架构 Archive，在关闭代码签名后将真实 `.app` 打包到 `Payload/BridgeChat.app`。`verify-unsigned-ipa.py` 检查平台、Mach-O 可执行文件、权限和版本，避免误交付模拟器包或源码压缩包。未签名 IPA 不可直接上传到要求签名的服务器安装发布入口，签名完成后再发布。

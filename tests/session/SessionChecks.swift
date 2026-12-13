@@ -122,6 +122,15 @@ import Foundation
         } else if path == "v1/profile" {
             precondition(method == "POST")
             data = Self.json(["user":["id":"7","display_name":"林晓","username":"lin_xiao"],"bio":"简介","avatar":"AQID"])
+        } else if path == "v1/media" {
+            precondition(method == "POST" && body?["message_id"] as? String == "103")
+            data = Self.json(["offset":0, "size":3, "token":body?["variant"] as? String == "file" ? "swapped" : String(repeating:"p", count:32), "data":"AQID"])
+        } else if path == "v1/links/resolve" {
+            precondition(method == "POST" && body?["url"] as? String == "https://t.me/club")
+            data = Self.json(["chat":["id":"-500","title":"Club","last_message":"","unread_count":0,"is_group":true,"can_send":true]])
+        } else if path == "v1/chats/members" {
+            precondition(method == "POST" && body?["query"] as? String == "lin")
+            data = Self.json(["members":[["id":"7","display_name":"林晓","username":"lin","status":"在线","online":true]]])
         } else if path == "v1/avatar" {
             precondition(method == "POST" && body?["user_id"] as? String == "7")
             data = Self.json(["avatar":"BAUG"])
@@ -257,6 +266,21 @@ import Foundation
         check(bitmap == Data([1,2,3]), "sticker image uses authorized transport")
         let chat = store.chats[0]
 
+        let pic = Message(id:"103",chat_id:"10",text:"",outgoing:false,date:1,status:"sent",
+                          media:MessageMedia(kind:"photo",preview:String(repeating:"p",count:32),file:String(repeating:"f",count:32)))
+        let data = try? await store.loadMedia(pic, variant:"preview")
+        check(data == Data([1,2,3]), "media preview can be decoded in an active scope")
+        let invalidFile = try? await store.loadMedia(pic, variant:"file")
+        check(invalidFile == nil, "media download rejects swapped references")
+        let dest = try! await store.resolveLink("https://t.me/club")
+        check(dest.chat?.isGroup == true && store.chat == nil, "resolving a group does not join it or move the conversation")
+        if store.auth?.licenseKind == .exclusive {
+            let list = try! await store.groupMembers("-500",query:"lin")
+            check(list.first?.online == true && list.first?.status == "在线", "group members include permitted presence")
+        } else {
+            let list = try? await store.groupMembers("-500",query:"lin")
+            check(list == nil, "timed membership lookup is rejected")
+        }
         APIClient.holdNextMessages = true
         store.open(chat)
         await eventually("pending initial messages") { APIClient.heldMessages != nil }

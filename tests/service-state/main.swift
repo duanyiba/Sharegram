@@ -108,4 +108,13 @@ let receipt = try JSONDecoder().decode(Message.self, from: Data(#"{"id":"4","cha
 precondition(receipt.is_read == false && receipt.sticker?.emoji == "🙂")
 precondition(searchMessage.is_read == nil && searchMessage.sticker == nil)
 print("PASS: 2 decoded receipt and sticker checks")
+let exampleChannel = try JSONDecoder().decode(Chat.self, from: Data(#"{"id":"-501","title":"News","last_message":"","unread_count":2,"is_group":false,"is_channel":true,"can_send":false}"#.utf8))
+precondition(exampleChannel.isChannel && !exampleChannel.canCompose && !exampleChannel.isGroup)
+let rich = try JSONDecoder().decode(Message.self, from: Data(#"{"id":"100","chat_id":"-500","text":"🦊@abc","outgoing":false,"date":42,"sender":{"id":"8","display_name":"Chen"},"entities":[{"offset":2,"length":4,"type":"mention"}],"reply":{"id":"80","text":"原文"},"media":{"kind":"link","title":"News"}}"#.utf8))
+precondition(rich.sender?.display_name == "Chen" && rich.reply?.id == "80" && rich.media?.kind == "link" && rich.entities?.first?.offset == 2)
+let mark = DraftMention(offset:2,token:"@abc",userID:"7")
+precondition(mark.matches("🦊@abc") && !mark.matches("@abc"))
+precondition(mark.edited(range:NSRange(location:0,length:0),replacement:"🦊")?.matches("🦊🦊@abc") == true)
+precondition(mark.edited(range:NSRange(location:3,length:1),replacement:"Z") == nil)
+print("PASS: 5 decoded community, entity, media and UTF-16 mention checks")
 

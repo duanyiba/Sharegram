@@ -295,9 +295,11 @@ struct ChatListScreen: View {
                         }
                         .listRowInsets(EdgeInsets()).listRowSeparator(.hidden)
                         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                            Button { pendingDeletion = chat; confirmDeletion = true } label: {
-                                Label("删除", systemImage: "trash")
-                            }.tint(.red).disabled(store.chatActionID != nil)
+                            if !chat.isGroup && !chat.isChannel {
+                                Button { pendingDeletion = chat; confirmDeletion = true } label: {
+                                    Label("删除", systemImage: "trash")
+                                }.tint(.red).disabled(store.chatActionID != nil)
+                            }
                             Button { changeChat(chat, pinned: !chat.isPinned) } label: {
                                 Label(chat.isPinned ? "取消置顶" : "置顶", systemImage: chat.isPinned ? "pin.slash" : "pin")
                             }.tint(ChatTheme.actionFill).disabled(store.chatActionID != nil)
@@ -379,6 +381,7 @@ struct GlobalSearchScreen: View {
         VStack(spacing: 0) {
             if store.selectedSearchMessage != nil {
                 SearchContextScreen { if store.openSearchContextChat() { dismiss() } }
+                    .telegramLinks { dismiss() }
             } else {
                 searchField
                 results
@@ -655,7 +658,10 @@ struct ContactsScreen: View {
         }
         .task(id: store.auth?.contentIdentity) {
             guard store.phase == .ready, store.auth?.canChat == true else { return }
-            await store.refreshContacts()
+            repeat {
+                await store.refreshContacts()
+                do { try await Task.sleep(nanoseconds: 45_000_000_000) } catch { return }
+            } while !Task.isCancelled && store.phase == .ready
         }
         .onAppear { viewIsActive = true }
         .onDisappear {
@@ -822,7 +828,8 @@ private struct ContactRow: View {
                     RemoteAvatar(name: name, size: 52, source: .contact(contact.id))
                     VStack(alignment: .leading, spacing: 5) {
                         Text(name).font(.body.weight(.semibold)).foregroundColor(.primary).lineLimit(1)
-                        Text(username ?? "Telegram 联系人").font(.subheadline).foregroundColor(.secondary).lineLimit(1)
+                        Text(contact.status ?? username ?? "Telegram 联系人").font(.subheadline)
+                            .foregroundColor(contact.online == true ? ChatTheme.accent : .secondary).lineLimit(1)
                     }.frame(maxWidth: .infinity, alignment: .leading)
                 }.padding(.leading, 16).padding(.vertical, 10).contentShape(Rectangle())
             }.buttonStyle(ChatRowButtonStyle()).accessibilityHint("查看好友资料")
@@ -844,7 +851,12 @@ private struct ChatRow: View {
         HStack(spacing: 12) {
             RemoteAvatar(name: chat.title, size: 54, source: .chat(chat.id))
             VStack(alignment: .leading, spacing: 5) {
-                Text(chat.title).font(.body.weight(.semibold)).foregroundColor(.primary).lineLimit(1)
+                HStack(spacing: 5) {
+                    if chat.isChannel || chat.isGroup {
+                        Image(systemName: chat.isChannel ? "megaphone.fill" : "person.2.fill").font(.caption).foregroundColor(.secondary)
+                    }
+                    Text(chat.title).font(.body.weight(.semibold)).foregroundColor(.primary).lineLimit(1)
+                }
                 Text(chat.last_message.isEmpty ? "暂无文字消息" : chat.last_message)
                     .font(.subheadline).foregroundColor(.secondary).lineLimit(1)
             }.frame(maxWidth: .infinity, alignment: .leading)
@@ -877,6 +889,17 @@ struct ChatScreen: View {
     @State private var composerFocused = false
     @State private var composerHeight: CGFloat = 42
     @State private var showingProfile = false
+    @State private var groupProfile = false
+    @State private var memberProfile: Contact?
+    @State private var community: Community?
+    @State private var replying: Message?
+    @State private var quoteID: String?
+    @State private var flashID: String?
+    @State private var requestedCaret: Int?
+    @State private var cursor = 0
+    @State private var mentions: [DraftMention] = []
+    @State private var suggestions: [Contact] = []
+    @State private var memberNotice: String?
     @State private var showingStickers = false
     @State private var sendingStickerID: String?
     @State private var visibleIncoming = Set<String>()
@@ -887,8 +910,9 @@ struct ChatScreen: View {
     @State private var firstVisibleID: String?
     private let bottomID = "message-list-bottom"
     private var canCompose: Bool {
-        !store.busy && sendingStickerID == nil && store.chat?.id == chat.id && store.auth?.canChat == true
+        writable && !store.busy && sendingStickerID == nil && store.chat?.id == chat.id && store.auth?.canChat == true
     }
+    private var writable: Bool { chat.canCompose && community?.can_send != false }
     private var canSend: Bool { canCompose && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && text.utf16.count <= 4096 }
     private var isPrivateChat: Bool { (Int64(chat.id) ?? 0) > 0 }
 
@@ -910,7 +934,10 @@ struct ChatScreen: View {
                         if store.messages.isEmpty { messagePlaceholder.padding(.vertical, 72).frame(maxWidth: .infinity) }
                         ForEach(Array(store.messages.enumerated()), id: \.element.id) { index, message in
                             if startsDay(at: index) { dayLabel(message.date) }
-                            MessageBubble(message: message).id(message.id)
+                            timelineRow(message)
+                                .padding(.vertical, 2)
+                                .background(flashID == message.id ? ChatTheme.accent.opacity(0.18) : Color.clear, in: RoundedRectangle(cornerRadius: 17))
+                                .id(message.id)
                                 .background(GeometryReader { geometry in
                                     Color.clear.preference(key: VisibleFrames.self,
                                         value: [message.id: geometry.frame(in: .named("messageViewport"))])
@@ -937,7 +964,7 @@ struct ChatScreen: View {
                         nearBottom = latestIsNearBottom
                         firstVisibleID = firstID
                         visibleIncoming = visible
-                        store.replaceVisible(showingProfile ? [] : visible)
+                        store.replaceVisible(showingProfile || groupProfile || memberProfile != nil || quoteID != nil ? [] : visible)
                     }
                 }
                 .onChange(of: store.messages.last?.id) { id in
@@ -950,6 +977,15 @@ struct ChatScreen: View {
                     }
                 }
                 .onChange(of: viewport.size.height) { _ in if nearBottom { scrollToBottom(reader, animated: false) } }
+                .onChange(of: flashID) { id in
+                    guard let id = id else { return }
+                    withAnimation(.easeOut(duration: 0.18)) { reader.scrollTo(id, anchor: .center) }
+                }
+                .task(id: flashID) {
+                    guard flashID != nil else { return }
+                    do { try await Task.sleep(nanoseconds: 1_600_000_000) } catch { return }
+                    flashID = nil
+                }
                 .overlay(alignment: .bottomTrailing) {
                     if !nearBottom && !store.messages.isEmpty {
                         Button { scrollToBottom(reader, animated: true) } label: {
@@ -967,8 +1003,18 @@ struct ChatScreen: View {
             // or sticker picker must never count as visible for read receipts.
             VStack(spacing: 0) {
                 timeline
-                composer
-                if showingStickers {
+                if writable {
+                    if let target = replying { replyBanner(target) }
+                    if let token = activeMention { suggestionsList(token) }
+                    composer
+                } else {
+                    Button { groupProfile = true } label: {
+                        Label(chat.isChannel ? "频道资料" : "此群暂不可发言 · 查看资料",
+                              systemImage: chat.isChannel ? "megaphone" : "person.2")
+                            .frame(maxWidth: .infinity, minHeight: 46).modifier(GlassSurface(radius: 24))
+                    }.padding(.horizontal, 14).padding(.vertical, 8)
+                }
+                if showingStickers && writable {
                     StickerPalette(sendingID: sendingStickerID, onSelect: sendSticker,
                                    onClose: { showingStickers = false })
                         .frame(height: min(320, max(140, available.size.height * 0.38)))
@@ -993,7 +1039,10 @@ struct ChatScreen: View {
                     .buttonStyle(.plain)
                     .accessibilityLabel("查看\(chat.title)的资料")
                     .accessibilityIdentifier("chat.profile")
-                } else { chatTitle }
+                } else {
+                    Button { composerFocused = false; showingStickers = false; store.replaceVisible([]); groupProfile = true } label: { chatTitle }
+                        .buttonStyle(.plain).accessibilityLabel("查看\(chat.title)的资料")
+                }
             }
             ToolbarItem(placement: .navigationBarTrailing) {
                 if store.loadingMessages { ProgressView().scaleEffect(0.8).accessibilityLabel("正在同步消息") }
@@ -1004,6 +1053,23 @@ struct ChatScreen: View {
             store.replaceVisible(visibleIncoming)
         }) {
             PersonProfileScreen(source: .chat(chat.id), name: chat.title, openChat: nil)
+        }
+        .telegramLinks()
+        .sheet(isPresented: $groupProfile, onDismiss: resumeReading) { CommunityScreen(chat: chat) }
+        .sheet(item: $memberProfile, onDismiss: resumeReading) { person in
+            PersonProfileScreen(source: .member(chat.id, person.id), name: person.display_name, openChat: nil)
+        }
+        .sheet(isPresented: Binding(get: { quoteID != nil }, set: { if !$0 { quoteID = nil } }), onDismiss: resumeReading) {
+            if let id = quoteID { QuotedWindow(chatID: chat.id, messageID: id) }
+        }
+        .task(id: store.jumpMessageID) {
+            guard let id = store.jumpMessageID, store.chat?.id == chat.id else { return }
+            store.jumpMessageID = nil
+            jump(id)
+        }
+        .task(id: chat.can_send) {
+            guard !isPrivateChat else { return }
+            if let info = try? await store.community(chat.id), !Task.isCancelled { community = info }
         }
         .onChange(of: composerFocused) { if $0 { showingStickers = false } }
         .onAppear { viewIsActive = true }
@@ -1021,7 +1087,12 @@ struct ChatScreen: View {
     private var chatTitle: some View {
         HStack(spacing: 8) {
             RemoteAvatar(name: chat.title, size: 32, source: .chat(chat.id))
-            Text(chat.title).font(.headline).foregroundColor(.primary).lineLimit(1)
+            VStack(spacing: 1) {
+                Text(chat.title).font(.headline).foregroundColor(.primary).lineLimit(1)
+                if let n = community?.member_count {
+                    Text(chat.isChannel ? "\(n) 位订阅者" : "\(n) 位成员").font(.caption2).foregroundColor(.secondary)
+                }
+            }
             if isPrivateChat {
                 Image(systemName: "chevron.right").font(.caption2.weight(.semibold)).foregroundColor(.secondary)
                     .accessibilityHidden(true)
@@ -1050,7 +1121,8 @@ struct ChatScreen: View {
                     if text.isEmpty {
                         Text("消息").font(.body).foregroundColor(.secondary).padding(.horizontal, 12).padding(.top, 10).allowsHitTesting(false)
                     }
-                    ComposerTextView(text: $text, focused: $composerFocused, height: $composerHeight)
+                    ComposerTextView(text: $text, focused: $composerFocused, height: $composerHeight,
+                                     cursor: $cursor, requestedCaret: $requestedCaret, mentions: $mentions)
                         .frame(height: composerHeight).accessibilityIdentifier("chat.composer")
                 }.frame(maxWidth: .infinity)
                 Button {
@@ -1106,36 +1178,82 @@ struct ChatScreen: View {
     }
     private func send() {
         guard canSend else { return }
-        let outgoing = text
-        Task { if await store.send(outgoing), text == outgoing { text = "" } }
+        let outgoing = text, references = mentions, quote = replying?.id
+        Task {
+            guard store.chat?.id == chat.id else { return }
+            if await store.send(outgoing, replyTo: quote, mentions: references) {
+                if text == outgoing { text = ""; mentions = []; cursor = 0; requestedCaret = nil }
+                if replying?.id == quote { replying = nil }
+            }
+        }
     }
     private func sendSticker(_ sticker: Sticker) {
         guard canCompose, showingStickers, viewIsActive, scenePhase == .active else { return }
         let lifecycle = visibleLifecycle
         sendingStickerID = sticker.id
+        let quote = replying?.id
         Task {
             defer { sendingStickerID = nil }
             guard viewIsActive, lifecycle == visibleLifecycle, scenePhase == .active,
                   store.chat?.id == chat.id else { return }
-            if await store.sendSticker(chatID: chat.id, sticker: sticker),
+            if await store.sendSticker(chatID: chat.id, sticker: sticker, replyTo: quote),
                viewIsActive, lifecycle == visibleLifecycle, store.chat?.id == chat.id {
+                if replying?.id == quote { replying = nil }
                 // Sending a sticker leaves the user's text draft intact.
                 showingStickers = false
             }
         }
     }
     private func clearDraft() {
+        replying = nil; mentions = []; cursor = 0; requestedCaret = nil; suggestions = []
+        memberProfile = nil; groupProfile = false; quoteID = nil
         text = ""; composerFocused = false; showingStickers = false; visibleIncoming = []
     }
 }
 
 private struct MessageBubble: View {
     let message: Message
+    var showOriginal: ((String) -> Void)? = nil
+    var showMember: ((Contact) -> Void)? = nil
+    @ViewBuilder private var authorAndQuote: some View {
+        if let person = message.sender, !message.outgoing {
+            if let showMember = showMember, (Int64(person.id) ?? 0) > 0 {
+                Button { showMember(person) } label: {
+                    Text(person.display_name).font(.subheadline.bold()).lineLimit(1).foregroundColor(ChatTheme.accent)
+                }.buttonStyle(.plain).accessibilityHint("查看群成员资料")
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                Text(person.display_name).font(.subheadline.bold()).foregroundColor(ChatTheme.accent)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        if let quote = message.reply {
+            Button { showOriginal?(quote.id) } label: {
+                HStack(spacing: 8) {
+                    Capsule().fill(ChatTheme.accent).frame(width: 3)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(quote.sender_name ?? "引用消息").font(.caption.bold()).foregroundColor(ChatTheme.accent).lineLimit(1)
+                        Text(quote.text).font(.subheadline).lineLimit(2).foregroundColor(.primary)
+                    }.multilineTextAlignment(.leading)
+                    Spacer(minLength: 0)
+                }.fixedSize(horizontal: false, vertical: true)
+                    .padding(8).background(ChatTheme.accent.opacity(0.09), in: RoundedRectangle(cornerRadius: 9))
+                    .contentShape(Rectangle())
+            }.buttonStyle(.plain).disabled(showOriginal == nil).accessibilityHint("定位原消息")
+        }
+    }
     var body: some View {
         HStack(alignment: .bottom, spacing: 0) {
             if message.outgoing { Spacer(minLength: 48) }
+            if !message.outgoing, let person = message.sender, (Int64(person.id) ?? 0) > 0 {
+                Button { showMember?(person) } label: {
+                    RemoteAvatar(name: person.display_name, size: 32, source: .member(message.chat_id, person.id))
+                }.buttonStyle(.plain).accessibilityLabel("查看\(person.display_name)的资料")
+                    .disabled(showMember == nil).padding(.trailing, 7)
+            }
             if let sticker = message.sticker {
                 VStack(alignment: message.outgoing ? .trailing : .leading, spacing: 4) {
+                    authorAndQuote
                     StickerArtwork(sticker: sticker, sending: false, onSelect: nil)
                         .id(sticker.id).frame(width: 148, height: 148)
                     metadata.padding(.horizontal, 9).padding(.vertical, 4)
@@ -1143,13 +1261,15 @@ private struct MessageBubble: View {
                 }
             } else {
                 VStack(alignment: .trailing, spacing: 5) {
-                    Text(message.text).font(.body).textSelection(.enabled).multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
+                    authorAndQuote
+                    if message.media != nil { MessageMediaView(message: message) }
+                    else { RichMessageText(message: message).frame(maxWidth: message.sender != nil || message.reply != nil ? .infinity : nil, alignment: .leading) }
                     metadata
                 }
                 .padding(.horizontal, 12).padding(.vertical, 9)
                 .background(message.outgoing ? ChatTheme.outgoing : ChatTheme.surface, in: RoundedRectangle(cornerRadius: 17, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 17).stroke(Color.primary.opacity(0.025), lineWidth: 0.5))
-                .accessibilityElement(children: .combine)
+                .accessibilityElement(children: .contain)
             }
             if !message.outgoing { Spacer(minLength: 48) }
         }
@@ -1325,6 +1445,9 @@ private struct ComposerTextView: UIViewRepresentable {
     @Binding var text: String
     @Binding var focused: Bool
     @Binding var height: CGFloat
+    @Binding var cursor: Int
+    @Binding var requestedCaret: Int?
+    @Binding var mentions: [DraftMention]
     func makeCoordinator() -> Coordinator { Coordinator(self) }
     func makeUIView(context: Context) -> UITextView {
         let view = UITextView()
@@ -1344,13 +1467,34 @@ private struct ComposerTextView: UIViewRepresentable {
     func updateUIView(_ view: UITextView, context: Context) {
         context.coordinator.parent = self
         if view.text != text { view.text = text }
+        if let next = requestedCaret {
+            view.selectedRange = NSRange(location: min(next, view.text.utf16.count), length: 0)
+            DispatchQueue.main.async {
+                if requestedCaret == next { requestedCaret = nil }
+            }
+        }
+        if focused && !view.isFirstResponder && view.window != nil { view.becomeFirstResponder() }
         if !focused && view.isFirstResponder { view.resignFirstResponder() }
         context.coordinator.resize(view)
     }
     final class Coordinator: NSObject, UITextViewDelegate {
         var parent: ComposerTextView
         init(_ parent: ComposerTextView) { self.parent = parent }
-        func textViewDidChange(_ view: UITextView) { parent.text = view.text; resize(view) }
+        func textView(_ view: UITextView, shouldChangeTextIn range: NSRange, replacementText text: String) -> Bool {
+            parent.mentions = parent.mentions.compactMap { $0.edited(range: range, replacement: text) }
+            return true
+        }
+        func textViewDidChangeSelection(_ view: UITextView) {
+            guard view.isFirstResponder, view.markedTextRange == nil, view.selectedRange.location != NSNotFound else { return }
+            let location = view.selectedRange.length == 0 ? view.selectedRange.location : -1
+            if parent.cursor != location { DispatchQueue.main.async { [weak self] in self?.parent.cursor = location } }
+        }
+        func textViewDidChange(_ view: UITextView) {
+            parent.text = view.text
+            parent.cursor = view.markedTextRange == nil ? view.selectedRange.location : -1
+            parent.mentions = parent.mentions.filter { $0.matches(view.text) }
+            resize(view)
+        }
         func textViewDidBeginEditing(_ view: UITextView) { parent.focused = true }
         func textViewDidEndEditing(_ view: UITextView) { parent.focused = false }
         func resize(_ view: UITextView) {
@@ -1454,7 +1598,7 @@ struct AccountScreen: View {
                 } header: { Text("服务状态") }
             }
             Section {
-                settingsValue("当前版本", symbol: "app.badge", value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.4.3")
+                settingsValue("当前版本", symbol: "app.badge", value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.4.4")
                 Button {
                     checkingUpdate = true
                     Task { await store.checkUpdate(); checkingUpdate = false }
@@ -1618,6 +1762,9 @@ private struct PersonProfileScreen: View {
                                 .frame(width: 112, height: 112).clipShape(Circle()).accessibilityLabel("头像")
                         } else { Avatar(title: title, size: 112) }
                         Text(title).font(.title2.bold()).multilineTextAlignment(.center).textSelection(.enabled)
+                        if let status = profile?.user.status {
+                            Text(status).font(.subheadline).foregroundColor(profile?.user.online == true ? ChatTheme.accent : .secondary)
+                        }
                         if let name = profile?.user.username, !name.isEmpty {
                             Text("@" + name).font(.body).foregroundColor(ChatTheme.accent).textSelection(.enabled)
                         }
@@ -1625,7 +1772,8 @@ private struct PersonProfileScreen: View {
                     if let bio = profile?.bio, !bio.isEmpty {
                         VStack(alignment: .leading, spacing: 8) {
                             Text("个人简介").font(.footnote.weight(.medium)).foregroundColor(.secondary)
-                            Text(bio).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                            Text(RichContent.build(bio, profile?.bio_links)).textSelection(.enabled)
+                                .fixedSize(horizontal: false, vertical: true).tint(ChatTheme.accent)
                         }.frame(maxWidth: .infinity, alignment: .leading).padding(18)
                             .background(ChatTheme.surface, in: RoundedRectangle(cornerRadius: 20))
                     }
@@ -1641,6 +1789,7 @@ private struct PersonProfileScreen: View {
                 .navigationTitle("个人资料").navigationBarTitleDisplayMode(.inline)
                 .toolbar { ToolbarItem(placement: .navigationBarTrailing) { Button("完成") { dismiss() } } }
         }.tint(ChatTheme.accent)
+        .telegramLinks { dismiss() }
         .task(id: attempt) { await load() }
         .onChange(of: scenePhase) { if $0 != .active { close() } }
         .onChange(of: store.auth?.contentIdentity) { _ in close() }
@@ -1702,6 +1851,747 @@ private struct Avatar: View {
             .background(LinearGradient(colors: [color.opacity(0.78), color], startPoint: .top, endPoint: .bottom), in: Circle()).accessibilityHidden(true)
     }
 }
+
+private extension ChatScreen {
+    func resumeReading() {
+        guard viewIsActive, scenePhase == .active, store.chat?.id == chat.id, store.auth?.canChat == true else { return }
+        store.replaceVisible(visibleIncoming)
+    }
+    func jump(_ id: String) {
+        if store.messages.contains(where: { $0.id == id }) {
+            flashID = id
+        } else {
+            store.replaceVisible([])
+            composerFocused = false
+            quoteID = id
+        }
+    }
+    func reply(_ message: Message) {
+        guard writable else { return }
+        replying = message
+        showingStickers = false
+        composerFocused = true
+    }
+    func timelineRow(_ message: Message) -> some View {
+        MessageBubble(message: message, showOriginal: { jump($0) }, showMember: { user in
+            guard chat.isGroup, (Int64(user.id) ?? 0) > 0 else { return }
+            store.replaceVisible([]); composerFocused = false; showingStickers = false
+            memberProfile = user
+        })
+        .contextMenu {
+            if writable {
+                Button { reply(message) } label: { Label("引用回复", systemImage: "arrowshape.turn.up.left") }
+            }
+            if chat.isGroup && writable, let person = message.sender, !message.outgoing,
+               (Int64(person.id) ?? 0) > 0 {
+                Button { insert(person, range: NSRange(location: text.utf16.count, length: 0)) } label: {
+                    Label("提及 \(person.display_name)", systemImage: "at")
+                }
+            }
+            if let original = message.reply {
+                Button { jump(original.id) } label: { Label("查看原消息", systemImage: "text.magnifyingglass") }
+            }
+        }
+        .accessibilityAction(named: Text("引用回复")) { reply(message) }
+    }
+    func replyBanner(_ target: Message) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "arrowshape.turn.up.left.fill").foregroundColor(ChatTheme.accent)
+            Button { jump(target.id) } label: {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("回复 " + (target.outgoing ? "我" : (target.sender?.display_name ?? chat.title)))
+                        .font(.subheadline.weight(.semibold)).foregroundColor(ChatTheme.accent).lineLimit(1)
+                    Text(target.snippet).font(.subheadline).foregroundColor(.secondary).lineLimit(1)
+                }.frame(maxWidth: .infinity, alignment: .leading)
+            }.buttonStyle(.plain)
+            Button { replying = nil } label: {
+                Image(systemName: "xmark.circle.fill").foregroundColor(.secondary).frame(width: 44, height: 44)
+            }.accessibilityLabel("取消引用")
+        }.padding(.leading, 14).padding(.trailing, 4).padding(.vertical, 5)
+            .background(ChatTheme.surface, in: RoundedRectangle(cornerRadius: 16)).padding(.horizontal, 12)
+    }
+    var activeMention: String? {
+        guard chat.isGroup, writable, !showingStickers, cursor >= 1, cursor <= text.utf16.count else { return nil }
+        let range = NSRange(location: 0, length: cursor)
+        guard let prefixRange = Range(range, in: text) else { return nil }
+        let prefix = String(text[prefixRange].suffix(66))
+        guard let start = prefix.lastIndex(of: "@") else { return nil }
+        let token = String(prefix[start...])
+        guard token.count <= 64, !token.contains(where: { $0.isWhitespace }),
+              start == prefix.startIndex || !prefix[prefix.index(before: start)].isASCII ||
+                prefix[prefix.index(before: start)].isWhitespace || prefix[prefix.index(before: start)].isPunctuation,
+              !mentions.contains(where: { cursor > $0.offset && cursor <= $0.offset + $0.length }) else { return nil }
+        return token
+    }
+    func suggestionsList(_ token: String) -> some View {
+        ScrollView {
+            LazyVStack(spacing: 1) {
+                if let notice = memberNotice {
+                    Text(notice).font(.footnote).foregroundColor(.secondary).padding(12)
+                } else if suggestions.isEmpty { ProgressView().padding(12) }
+                ForEach(suggestions) { person in
+                    Button {
+                        guard activeMention == token else { return }
+                        insert(person, range: NSRange(location: cursor - token.utf16.count, length: token.utf16.count))
+                    } label: {
+                        MemberLine(person: person, chatID: chat.id)
+                    }.buttonStyle(.plain)
+                }
+            }.padding(.horizontal, 12).padding(.vertical, 6)
+        }.frame(height: CGFloat(min(3, max(1, suggestions.count))) * 50 + 12)
+            .background(ChatTheme.surface, in: RoundedRectangle(cornerRadius: 18)).padding(.horizontal, 12)
+            .task(id: token) {
+                suggestions = []; memberNotice = nil
+                do {
+                    try await Task.sleep(nanoseconds: 270_000_000)
+                    let list = try await store.groupMembers(chat.id, query: String(token.dropFirst()))
+                    guard !Task.isCancelled, token == activeMention, store.chat?.id == chat.id else { return }
+                    suggestions = list
+                    if list.isEmpty { memberNotice = "没有匹配的群成员" }
+                } catch {
+                    if !Task.isCancelled && token == activeMention { memberNotice = error.localizedDescription }
+                }
+            }
+    }
+    func insert(_ person: Contact, range: NSRange) {
+        guard let target = Range(range, in: text) else { return }
+        let token = "@" + (person.username ?? person.display_name)
+        let gap = range.length == 0 && !text.isEmpty && text.last?.isWhitespace != true ? " " : ""
+        let replacement = gap + token + " "
+        var updated = text
+        updated.replaceSubrange(target, with: replacement)
+        var next = mentions.compactMap { $0.edited(range: range, replacement: replacement) }
+        next.append(DraftMention(offset: range.location + gap.utf16.count, token: token, userID: person.id))
+        mentions = next.sorted { $0.offset < $1.offset }
+        text = updated; cursor = range.location + replacement.utf16.count; requestedCaret = cursor
+        suggestions = []; memberNotice = nil; showingStickers = false; composerFocused = true
+    }
+}
+
+// Telegram entity ranges use UTF-16, including when emoji precede a link.
+private enum RichContent {
+    static let actionable = try! NSRegularExpression(
+        pattern: #"(?i)(?:https?://|tg://|(?<![\w.])(?:t\.me|telegram\.me)/)[^\s<>"，。！？、；：（）【】]+|(?<![\w.])@[a-z][a-z0-9_]{0,31}\b"#)
+    static func build(_ text: String, _ entities: [RichEntity]?, chat: String? = nil) -> AttributedString {
+        let styled = NSMutableAttributedString(string: text)
+        let raw = text as NSString
+        let full = NSRange(location: 0, length: raw.length)
+        func link(_ target: String, _ range: NSRange) {
+            var url = target.trimmingCharacters(in: .whitespacesAndNewlines)
+            if url.hasPrefix("@") { url = "https://t.me/" + url.dropFirst() }
+            if url.lowercased().hasPrefix("t.me/") || url.lowercased().hasPrefix("telegram.me/") {
+                url = "https://" + url
+            }
+            guard let value = URL(string: url), ["https","http","tg"].contains(value.scheme?.lowercased() ?? ""),
+                  value.user == nil, value.password == nil else { return }
+            styled.addAttribute(.link, value: value, range: range)
+        }
+        for match in actionable.matches(in: text, range: full) {
+            let token = raw.substring(with: match.range)
+            var trimmed = token
+            while let last = trimmed.last, ".,!?;:)]}’”".contains(last) { trimmed.removeLast() }
+            if !trimmed.isEmpty { link(trimmed, NSRange(location: match.range.location, length: trimmed.utf16.count)) }
+        }
+        for e in entities ?? [] {
+            guard e.offset >= 0, e.offset <= raw.length, e.length > 0, e.length <= raw.length - e.offset else { continue }
+            let range = NSRange(location: e.offset, length: e.length)
+            guard Range(range, in: text) != nil else { continue }
+            let word = raw.substring(with: range)
+            switch e.type ?? "text_url" {
+            case "mention", "url", "text_url":
+                styled.removeAttribute(.link, range: range)
+                link(e.url ?? word, range)
+            case "mention_name":
+                if let cid = chat, cid.hasPrefix("-"), let id = e.user_id,
+                   let uid = Int64(id), uid > 0, let target = URL(string: "bridgechat-member://user/\(cid)/\(uid)") {
+                    styled.addAttribute(.link, value: target, range: range)
+                }
+            case "bold": styled.addAttribute(.font, value: UIFont.boldSystemFont(ofSize: UIFont.preferredFont(forTextStyle: .body).pointSize), range: range)
+            case "italic": styled.addAttribute(.font, value: UIFont.italicSystemFont(ofSize: UIFont.preferredFont(forTextStyle: .body).pointSize), range: range)
+            case "code", "pre":
+                styled.removeAttribute(.link, range: range)
+                styled.addAttribute(.font, value: UIFont.monospacedSystemFont(ofSize: UIFont.preferredFont(forTextStyle: .callout).pointSize, weight: .regular), range: range)
+            case "underline": styled.addAttribute(.underlineStyle, value: NSUnderlineStyle.single.rawValue, range: range)
+            case "strikethrough": styled.addAttribute(.strikethroughStyle, value: NSUnderlineStyle.single.rawValue, range: range)
+            default: break
+            }
+        }
+        return (try? AttributedString(styled, including: \.uiKit)) ?? AttributedString(text)
+    }
+}
+
+private struct RichMessageText: View {
+    let message: Message
+    var body: some View {
+        Text(RichContent.build(message.text, message.entities, chat: message.chat_id))
+            .font(.body).textSelection(.enabled).multilineTextAlignment(.leading)
+            .fixedSize(horizontal: false, vertical: true).tint(ChatTheme.accent)
+    }
+}
+
+private struct ProfileTarget: Identifiable {
+    let source: ProfileSource
+    let name: String
+    var id: ProfileSource { source }
+}
+
+private struct TelegramRouter: ViewModifier {
+    @EnvironmentObject private var store: SessionStore
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var route: Task<Void, Never>?
+    @State private var target: ProfileTarget?
+    @State private var external: URL?
+    @State private var prompt: TelegramInvite?
+    @State private var invitationURL: String?
+    @State private var notice: String?
+    @State private var loading = false
+    let opened: () -> Void
+
+    func body(content: Content) -> some View {
+        content
+            .environment(\.openURL, OpenURLAction { url in
+                handle(url)
+                return .handled
+            })
+            .overlay(alignment: .top) {
+                if loading {
+                    HStack(spacing: 12) {
+                        ProgressView()
+                        Text("正在打开…").font(.subheadline)
+                        Button("取消") { clear() }
+                    }.padding(14).modifier(GlassSurface(radius: 20)).padding(8)
+                }
+            }
+            .sheet(item: $target) { person in
+                PersonProfileScreen(source: person.source, name: person.name, openChat: nil)
+            }
+            .alert(prompt?.title ?? "邀请", isPresented: Binding(get: { prompt != nil }, set: { if !$0 { prompt = nil } })) {
+                Button(prompt?.is_channel == true ? "加入频道" : "加入群组") {
+                    if let invite = prompt, let url = invitationURL { resolve(url, joining: invite.title) }
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text(invitationMessage)
+            }
+            .alert("打开外部链接？", isPresented: Binding(get: { external != nil }, set: { if !$0 { external = nil } })) {
+                Button("打开") { if let url = external { UIApplication.shared.open(url) } }
+                Button("取消", role: .cancel) {}
+            } message: { Text(external?.absoluteString ?? "") }
+            .alert("提示", isPresented: Binding(get: { notice != nil }, set: { if !$0 { notice = nil } })) {
+                Button("知道了", role: .cancel) {}
+            } message: { Text(notice ?? "") }
+            .onDisappear { clear() }
+            .onChange(of: store.auth?.contentIdentity) { _ in clear() }
+            .onChange(of: scenePhase) { if $0 != .active { clear() } }
+    }
+    private var invitationMessage: String {
+        var lines: [String] = []
+        if let n = prompt?.member_count { lines.append("\(n) 人") }
+        if let bio = prompt?.description { lines.append(String(bio.prefix(320))) }
+        lines.append("确认后将使用当前 Telegram 账号加入或提交申请。")
+        return lines.joined(separator: "\n")
+    }
+    private func clear() {
+        route?.cancel(); route = nil; loading = false
+        target = nil; prompt = nil; invitationURL = nil; notice = nil; external = nil
+    }
+    private func handle(_ url: URL) {
+        guard !loading, store.phase == .ready, scenePhase == .active,
+              url.user == nil, url.password == nil else { return }
+        let scheme = url.scheme?.lowercased() ?? ""
+        if scheme == "bridgechat-member", url.pathComponents.count == 3 {
+            let parts = url.pathComponents
+            target = ProfileTarget(source: .member(parts[1], parts[2]), name: "群成员")
+        } else if scheme == "tg" || (["https","http"].contains(scheme) &&
+            ["t.me","telegram.me","www.t.me","www.telegram.me"].contains(url.host?.lowercased() ?? "")) {
+            resolve(url.absoluteString)
+        } else if ["https","http"].contains(scheme), url.host != nil {
+            external = url
+        }
+    }
+    private func resolve(_ url: String, joining title: String? = nil) {
+        route?.cancel()
+        loading = true
+        let identity = store.auth?.contentIdentity
+        route = Task { @MainActor in
+            defer { if !Task.isCancelled { loading = false } }
+            do {
+                let reply: TelegramDestination
+                if let title = title { reply = try await store.joinCommunity(title: title, url: url) }
+                else { reply = try await store.resolveLink(url) }
+                guard !Task.isCancelled, identity == store.auth?.contentIdentity else { return }
+                if let preview = reply.preview {
+                    invitationURL = url; prompt = preview
+                } else if reply.pending == true { notice = "申请已提交，请等待管理员审核。" }
+                else { try store.openDestination(reply); opened() }
+            } catch {
+                guard !Task.isCancelled, identity == store.auth?.contentIdentity, !(error is CancellationError) else { return }
+                if (error as? APIError)?.code == "LINK_IS_USER", let parts = URLComponents(string: url) {
+                    let name = parts.queryItems?.first(where: { $0.name == "domain" })?.value
+                        ?? parts.path.split(separator: "/").first.map(String.init) ?? ""
+                    if name.range(of: "^[A-Za-z][A-Za-z0-9_]{0,31}$", options: .regularExpression) != nil {
+                        target = ProfileTarget(source: .handle(name), name: "@" + name)
+                        return
+                    }
+                }
+                notice = error.localizedDescription
+            }
+        }
+    }
+}
+
+private extension View {
+    func telegramLinks(opened: @escaping () -> Void = {}) -> some View {
+        modifier(TelegramRouter(opened: opened))
+    }
+}
+
+private struct MemberLine: View {
+    let person: Contact
+    let chatID: String
+    var body: some View {
+        HStack(spacing: 12) {
+            RemoteAvatar(name: person.display_name, size: 40, source: .member(chatID, person.id))
+            VStack(alignment: .leading, spacing: 3) {
+                Text(person.display_name).font(.body.weight(.medium)).foregroundColor(.primary).lineLimit(1)
+                Text(person.status ?? person.handle).font(.caption)
+                    .foregroundColor(person.online == true ? ChatTheme.accent : .secondary).lineLimit(1)
+            }
+            Spacer(minLength: 0)
+            if person.username != nil && person.status != nil {
+                Text(person.handle).font(.caption).foregroundColor(.secondary).lineLimit(1)
+            }
+        }.contentShape(Rectangle()).frame(minHeight: 48)
+    }
+}
+
+private struct CommunityScreen: View {
+    @EnvironmentObject private var store: SessionStore
+    @Environment(\.dismiss) private var dismiss
+    let chat: Chat
+    @State private var info: Community?
+    @State private var members: [Contact] = []
+    @State private var query = ""
+    @State private var member: Contact?
+    @State private var notice: String?
+    @State private var memberError: String?
+    @State private var confirming = false
+    @State private var joining = false
+    @State private var searching = false
+    @State private var refresh = UUID()
+    var body: some View {
+        AppNavigation {
+            List {
+                Section {
+                    VStack(spacing: 12) {
+                        RemoteAvatar(name: chat.title, size: 90, source: .chat(chat.id))
+                        Text(info?.title ?? chat.title).font(.title2.bold()).multilineTextAlignment(.center)
+                        if let name = info?.username { Text("@\(name)").foregroundColor(ChatTheme.accent).textSelection(.enabled) }
+                        if let count = info?.member_count { Text(chat.isChannel ? "\(count) 位订阅者" : "\(count) 位成员").font(.subheadline).foregroundColor(.secondary) }
+                    }.frame(maxWidth: .infinity).padding(.vertical, 8)
+                }.listRowBackground(Color.clear)
+                if let info = info {
+                    if let bio = info.description, !bio.isEmpty {
+                        Section("简介") { Text(RichContent.build(bio, nil)).textSelection(.enabled) }
+                    }
+                    if info.can_join && !info.is_member {
+                        Section {
+                            Button(chat.isChannel ? "加入频道" : "加入群组") { confirming = true }
+                                .disabled(joining).frame(maxWidth: .infinity)
+                        }
+                    }
+                    if info.is_group { membersSection }
+                } else if notice == nil { ProgressView("正在加载资料…") }
+                if let notice = notice {
+                    Section {
+                        Text(notice).foregroundColor(.secondary)
+                        Button("刷新") { refresh = UUID() }
+                    }
+                }
+            }.navigationTitle(chat.isChannel ? "频道资料" : "群组资料").navigationBarTitleDisplayMode(.inline)
+                .toolbar { ToolbarItem(placement: .navigationBarTrailing) { Button("完成") { dismiss() } } }
+        }
+        .telegramLinks { dismiss() }
+        .sheet(item: $member) { person in
+            PersonProfileScreen(source: .member(chat.id, person.id), name: person.display_name, openChat: nil)
+        }
+        .confirmationDialog("确认使用当前账号加入「\(chat.title)」？", isPresented: $confirming, titleVisibility: .visible) {
+            Button("确认加入") { join() }
+            Button("取消", role: .cancel) {}
+        }
+        .task(id: refresh) {
+            notice = nil
+            do { info = try await store.community(chat.id) }
+            catch { if !Task.isCancelled { notice = error.localizedDescription } }
+        }
+    }
+    private var membersSection: some View {
+        Section("群成员") {
+            TextField("查找群成员", text: $query).disableAutocorrection(true).textInputAutocapitalization(.never)
+            if searching { ProgressView() }
+            if let error = memberError { Text(error).font(.footnote).foregroundColor(.secondary) }
+            ForEach(members) { person in
+                Button { member = person } label: { MemberLine(person: person, chatID: chat.id) }.buttonStyle(.plain)
+            }
+        }.task(id: query) {
+            members = []; memberError = nil; searching = true
+            defer { if !Task.isCancelled { searching = false } }
+            do {
+                try await Task.sleep(nanoseconds: 300_000_000)
+                let list = try await store.groupMembers(chat.id, query: query)
+                guard !Task.isCancelled else { return }
+                members = list
+                if list.isEmpty { memberError = "没有可显示的成员。" }
+            } catch { if !Task.isCancelled { memberError = error.localizedDescription } }
+        }
+    }
+    private func join() {
+        guard !joining else { return }
+        joining = true
+        Task {
+            defer { joining = false }
+            do {
+                let result = try await store.joinCommunity(title: info?.title ?? chat.title, chatID: chat.id)
+                guard store.chat?.id == chat.id else { return }
+                if result.pending == true { notice = "申请已提交，请等待管理员审核。" }
+                else { try store.openDestination(result); dismiss() }
+            } catch { notice = error.localizedDescription }
+        }
+    }
+}
+
+private struct QuotedWindow: View {
+    @EnvironmentObject private var store: SessionStore
+    @Environment(\.dismiss) private var dismiss
+    let chatID: String
+    let messageID: String
+    @State private var result: SearchContextReply?
+    @State private var error: String?
+    var body: some View {
+        AppNavigation {
+            Group {
+                if let result = result {
+                    ScrollViewReader { proxy in
+                        ScrollView {
+                            VStack(spacing: 12) {
+                                ForEach(result.messages) { item in
+                                    MessageBubble(message: item).padding(8)
+                                        .background(item.id == messageID ? ChatTheme.accent.opacity(0.16) : Color.clear, in: RoundedRectangle(cornerRadius: 16))
+                                        .overlay(RoundedRectangle(cornerRadius: 16).stroke(item.id == messageID ? ChatTheme.accent : .clear))
+                                        .id(item.id)
+                                }
+                            }.padding(12)
+                        }.background(ChatTheme.chatCanvas).onAppear { proxy.scrollTo(messageID, anchor: .center) }
+                    }
+                } else if let error = error { Text(error).foregroundColor(.secondary).padding() }
+                else { ProgressView("正在定位原消息…") }
+            }.navigationTitle("消息上下文").navigationBarTitleDisplayMode(.inline)
+                .toolbar { ToolbarItem(placement: .navigationBarTrailing) { Button("返回聊天") { dismiss() } } }
+        }
+        .telegramLinks { dismiss() }
+        .task {
+            do { result = try await store.messageWindow(chatID: chatID, messageID: messageID) }
+            catch { if !Task.isCancelled { self.error = error.localizedDescription } }
+        }
+    }
+}
+
+import ImageIO
+import QuickLook
+
+private struct MessageMediaView: View {
+    @EnvironmentObject private var store: SessionStore
+    @Environment(\.scenePhase) private var scenePhase
+    let message: Message
+    @State private var thumbnail: UIImage?
+    @State private var placeholder = true
+    @State private var opening = false
+    @State private var opened: MediaPresentation?
+    @State private var failure: String?
+    @State private var loadTask: Task<Void, Never>?
+    @State private var current = UUID()
+    private var contentKey: String {
+        message.chat_id + "/" + message.id + "/" + (message.media?.preview ?? "") + "/" + (message.media?.file ?? "")
+    }
+
+    var body: some View {
+        Group {
+            if let media = message.media {
+                VStack(alignment: .leading, spacing: 8) {
+                    if media.kind == "link", media.has_text == true { RichMessageText(message: message) }
+                    if media.kind == "photo" {
+                        photo(media)
+                    } else {
+                        card(media)
+                    }
+                    if media.kind != "link", media.has_text == true { RichMessageText(message: message) }
+                    if let failure = failure {
+                        Text(failure).font(.footnote).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
+                }.frame(maxWidth: 288, alignment: .leading)
+            }
+        }
+        .task(id: contentKey) {
+            reset()
+            let generation = current
+            guard let media = message.media, media.preview != nil, media.spoiler != true else {
+                placeholder = false
+                return
+            }
+            placeholder = true
+            defer { if generation == current && !Task.isCancelled { placeholder = false } }
+            guard let data = try? await bytes("preview"), !Task.isCancelled,
+                  generation == current else { return }
+            thumbnail = decoded(data, maxSide: 840)
+        }
+        .sheet(item: $opened) { value in
+            AttachmentSheet(value: value)
+        }
+        .onChange(of: store.auth?.contentIdentity) { _ in reset() }
+        .onChange(of: scenePhase) { if $0 == .background { reset() } }
+        .onDisappear { reset() }
+    }
+
+    private func bytes(_ variant: String) async throws -> Data {
+        return try await store.loadMedia(message, variant: variant)
+    }
+
+    @ViewBuilder private func photo(_ media: MessageMedia) -> some View {
+        if media.file != nil || thumbnail != nil {
+            Button { open(media) } label: {
+                ZStack {
+                    if let thumbnail = thumbnail {
+                        Image(uiImage: thumbnail).resizable().scaledToFit().frame(maxHeight: 310)
+                    } else {
+                        VStack(spacing: 8) {
+                            if placeholder { ProgressView() }
+                            else { Label(media.spoiler == true ? "点按显示图片" : "打开图片", systemImage: "photo") }
+                            if !summary(media).isEmpty { Text(summary(media)).font(.caption) }
+                        }.foregroundColor(ChatTheme.accent).frame(maxWidth: .infinity, minHeight: 120)
+                            .background(Color.primary.opacity(0.055))
+                    }
+                    if opening { ProgressView().padding().background(.regularMaterial, in: Circle()) }
+                }.clipShape(RoundedRectangle(cornerRadius: 12)).contentShape(Rectangle())
+            }.buttonStyle(.plain).accessibilityLabel("查看图片").disabled(opening)
+        } else {
+            Label(status(media), systemImage: "photo").font(.subheadline).foregroundColor(.secondary)
+        }
+    }
+
+    private func card(_ media: MessageMedia) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let thumbnail = thumbnail {
+                Image(uiImage: thumbnail).resizable().scaledToFit().frame(maxWidth: .infinity, maxHeight: 170)
+                    .clipShape(RoundedRectangle(cornerRadius: 10)).accessibilityHidden(true)
+            }
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: icon(media)).font(.body.weight(.medium)).foregroundColor(ChatTheme.accent)
+                    .frame(width: 34, height: 34).background(ChatTheme.accent.opacity(0.12), in: Circle())
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(media.title).font(.subheadline.weight(.semibold)).lineLimit(3).textSelection(.enabled)
+                    if let detail = media.detail, !detail.isEmpty {
+                        Text(detail).font(.footnote).foregroundColor(.secondary).lineLimit(5).textSelection(.enabled)
+                    }
+                    if !summary(media).isEmpty {
+                        Text(summary(media)).font(.caption).foregroundColor(.secondary)
+                    }
+                }.frame(maxWidth: .infinity, alignment: .leading)
+            }
+            ForEach(Array((media.options ?? []).enumerated()), id: \.offset) { _, option in
+                Text(option).font(.footnote).frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(8).background(ChatTheme.accent.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+            }
+            if let text = media.url, let url = URL(string: text), let domain = url.host,
+               ["https","http"].contains(url.scheme?.lowercased() ?? ""), url.user == nil, url.password == nil {
+                Link(destination: url) {
+                    Label(media.kind == "location" ? "在地图中查看" : domain, systemImage: "arrow.up.right")
+                        .lineLimit(1).frame(minHeight: 44)
+                }.font(.subheadline.weight(.medium)).foregroundColor(ChatTheme.accent)
+            }
+            if media.file != nil {
+                Button { open(media) } label: {
+                    HStack(spacing: 8) {
+                        if opening { ProgressView() } else { Image(systemName: "arrow.down.circle") }
+                        Text(opening ? "正在下载…" : "下载并查看")
+                    }.font(.subheadline.weight(.semibold)).frame(minHeight: 44).foregroundColor(ChatTheme.accent)
+                }.buttonStyle(.plain).disabled(opening)
+            } else if ["audio", "voice", "video", "animation", "document"].contains(media.kind) {
+                Text(status(media)).font(.footnote).foregroundColor(.secondary)
+            }
+        }.padding(10).background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 13))
+    }
+    private func icon(_ media: MessageMedia) -> String {
+        switch media.kind {
+        case "contact": return "person.crop.circle"
+        case "poll": return "chart.bar.fill"
+        case "location": return "mappin.and.ellipse"
+        case "video", "animation": return "play.rectangle.fill"
+        case "audio", "voice": return "waveform"
+        case "link": return "link"
+        default: return "doc.fill"
+        }
+    }
+    private func status(_ media: MessageMedia) -> String {
+        if media.protected == true { return "此内容受保护，无法下载" }
+        if (media.size ?? 0) > 20 * 1024 * 1024 { return "附件超过 20 MB" }
+        return "附件暂不可用"
+    }
+    private func summary(_ media: MessageMedia) -> String {
+        var values: [String] = []
+        if let seconds = media.duration, seconds > 0 {
+            values.append(String(format: "%d:%02d", seconds / 60, seconds % 60))
+        }
+        if let size = media.size, size > 0 {
+            values.append(ByteCountFormatter.string(fromByteCount: Int64(size), countStyle: .binary))
+        }
+        return values.joined(separator: " · ")
+    }
+    private func decoded(_ data: Data, maxSide: Int) -> UIImage? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let type = CGImageSourceGetType(source) as String?,
+              ["public.jpeg", "public.png", "org.webmproject.webp", "public.heic"].contains(type)
+        else { return nil }
+        let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxSide, kCGImageSourceCreateThumbnailWithTransform: true]
+        guard let bitmap = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
+        return UIImage(cgImage: bitmap)
+    }
+    private func open(_ media: MessageMedia) {
+        guard !opening, let identity = store.auth?.contentIdentity, scenePhase == .active else { return }
+        if media.file == nil, let thumbnail = thumbnail { opened = MediaPresentation(image: thumbnail); return }
+        opening = true; failure = nil
+        let generation = current
+        loadTask = Task { @MainActor in
+            defer { if generation == current { opening = false; loadTask = nil } }
+            do {
+                let data = try await bytes("file")
+                guard !Task.isCancelled, generation == current, store.auth?.contentIdentity == identity,
+                      scenePhase == .active else { return }
+                if media.kind == "photo" {
+                    guard let image = decoded(data, maxSide: 3072) else {
+                        failure = "无法显示此图片，请重试。"
+                        return
+                    }
+                    opened = MediaPresentation(image: image)
+                } else {
+                    opened = try MediaPresentation(file: data, media: media)
+                }
+            } catch {
+                guard !Task.isCancelled, generation == current, store.auth?.contentIdentity == identity else { return }
+                failure = (error as? APIError)?.message ?? "下载失败，请稍后重试。"
+            }
+        }
+    }
+    private func reset() {
+        current = UUID(); loadTask?.cancel(); loadTask = nil
+        opened?.clear(); opened = nil; opening = false; thumbnail = nil; failure = nil
+    }
+}
+
+// Photos stay in memory. Explicitly opened files live in one protected, unique
+// temporary directory until dismissal, a scope change or app backgrounding.
+private final class MediaPresentation: Identifiable {
+    let id = UUID()
+    let image: UIImage?
+    let local: URL?
+    let directory: URL?
+    init(image: UIImage) { self.image = image; local = nil; directory = nil }
+    init(file: Data, media: MessageMedia) throws {
+        let defaults = ["voice":"voice.ogg", "audio":"audio.mp3", "video":"video.mp4", "animation":"animation.mp4"]
+        let original = (media.filename ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let clean = original.unicodeScalars.filter {
+            !CharacterSet.controlCharacters.contains($0) && !CharacterSet(charactersIn: "/\\:").contains($0)
+        }
+        var name = String(String.UnicodeScalarView(clean)).trimmingCharacters(in: CharacterSet(charactersIn: ". "))
+        if name.isEmpty { name = defaults[media.kind] ?? "文件.bin" }
+        if name.utf8.count > 180 {
+            let suffix = (name as NSString).pathExtension
+            name = suffix.count <= 12 && !suffix.isEmpty ? "文件." + suffix : "文件.bin"
+        }
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("BridgeMedia-" + UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false,
+            attributes: [.protectionKey: FileProtectionType.complete])
+        let url = folder.appendingPathComponent(name)
+        do { try file.write(to: url, options: [.atomic, .completeFileProtection]) }
+        catch { try? FileManager.default.removeItem(at: folder); throw error }
+        directory = folder; local = url; image = nil
+    }
+    func clear() { if let url = directory { try? FileManager.default.removeItem(at: url) } }
+    deinit { clear() }
+}
+
+private struct AttachmentSheet: View {
+    let value: MediaPresentation
+    @Environment(\.dismiss) private var dismiss
+    @State private var exporting = false
+    @State private var zoom: CGFloat = 1
+    private let supported = Set(["pdf", "txt", "rtf", "jpg", "jpeg", "png", "webp", "heic", "gif",
+        "mp4", "mov", "m4v", "mp3", "wav", "m4a", "aac", "caf", "ogg", "opus", "doc", "docx",
+        "xls", "xlsx", "csv", "ppt", "pptx", "pages", "numbers", "key"])
+    var body: some View {
+        AppNavigation {
+            Group {
+                if let image = value.image {
+                    GeometryReader { geo in
+                        ScrollView([.vertical, .horizontal]) {
+                            Image(uiImage: image).resizable().scaledToFit()
+                                .frame(width: geo.size.width * zoom, height: geo.size.height * zoom)
+                                .onTapGesture(count: 2) { zoom = zoom > 1 ? 1 : 2 }
+                        }.gesture(MagnificationGesture().onChanged { zoom = min(4, max(1, $0)) })
+                    }.background(Color.black)
+                } else if let url = value.local {
+                    if supported.contains(url.pathExtension.lowercased()) && QLPreviewController.canPreview(url as NSURL) {
+                        LocalMediaPreview(url: url)
+                    } else {
+                        VStack(spacing: 14) {
+                            Image(systemName: "doc").font(.largeTitle)
+                            Text(url.lastPathComponent).font(.headline)
+                            Text("当前系统不支持预览此格式，可保存到“文件”。").font(.subheadline).foregroundColor(.secondary)
+                            Button("保存到文件") { exporting = true }.frame(minHeight: 44)
+                        }.multilineTextAlignment(.center).padding(24)
+                    }
+                }
+            }
+            .navigationTitle(value.local?.lastPathComponent ?? "图片").navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) { Button("关闭") { dismiss() } }
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    if value.local != nil {
+                        Button { exporting = true } label: { Label("保存到文件", systemImage: "square.and.arrow.down") }
+                    }
+                }
+            }
+        }
+        .sheet(isPresented: $exporting) { if let url = value.local { MediaExporter(url: url) } }
+    }
+}
+
+private struct LocalMediaPreview: UIViewControllerRepresentable {
+    let url: URL
+    final class Source: NSObject, QLPreviewControllerDataSource {
+        let url: URL
+        init(url: URL) { self.url = url }
+        func numberOfPreviewItems(in controller: QLPreviewController) -> Int { 1 }
+        func previewController(_ controller: QLPreviewController, previewItemAt index: Int) -> QLPreviewItem { url as NSURL }
+    }
+    func makeCoordinator() -> Source { Source(url: url) }
+    func makeUIViewController(context: Context) -> QLPreviewController {
+        let controller = QLPreviewController()
+        controller.dataSource = context.coordinator
+        return controller
+    }
+    func updateUIViewController(_ controller: QLPreviewController, context: Context) {}
+}
+
+private struct MediaExporter: UIViewControllerRepresentable {
+    let url: URL
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        UIDocumentPickerViewController(forExporting: [url], asCopy: true)
+    }
+    func updateUIViewController(_ controller: UIDocumentPickerViewController, context: Context) {}
+}
+
 
 private struct ChatMark: View {
     let size: CGFloat

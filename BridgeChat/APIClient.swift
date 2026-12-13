@@ -143,7 +143,13 @@ struct Chat: Decodable, Identifiable {
     let title: String
     let last_message: String
     let unread_count: Int
-    let is_pinned: Bool?
+    var is_pinned: Bool?
+    var is_channel: Bool? = nil
+    var is_group: Bool? = nil
+    var can_send: Bool? = nil
+    var isChannel: Bool { is_channel == true }
+    var isGroup: Bool { !isChannel && (is_group ?? id.hasPrefix("-")) }
+    var canCompose: Bool { !isChannel && can_send != false }
     var isPinned: Bool { is_pinned == true }
     init(id: String, title: String, last_message: String, unread_count: Int, is_pinned: Bool? = nil) {
         self.id = id; self.title = title; self.last_message = last_message
@@ -159,12 +165,113 @@ struct Message: Decodable, Identifiable {
     let status: String?
     let is_read: Bool?
     let sticker: Sticker?
+    let sender: Contact?
+    let reply: MessageQuote?
+    let entities: [RichEntity]?
+    let media: MessageMedia?
     init(id: String, chat_id: String, text: String, outgoing: Bool, date: Double, status: String?,
-         is_read: Bool? = nil, sticker: Sticker? = nil) {
+         is_read: Bool? = nil, sticker: Sticker? = nil, sender: Contact? = nil, reply: MessageQuote? = nil,
+         entities: [RichEntity]? = nil, media: MessageMedia? = nil) {
         self.id = id; self.chat_id = chat_id; self.text = text; self.outgoing = outgoing
         self.date = date; self.status = status; self.is_read = is_read; self.sticker = sticker
+        self.sender = sender; self.reply = reply; self.entities = entities; self.media = media
+    }
+    var snippet: String {
+        if let label = media?.title, !label.isEmpty { return label }
+        if let sticker = sticker { return sticker.emoji + " 贴纸" }
+        return text.isEmpty ? "消息" : String(text.prefix(160))
     }
 }
+struct MessageQuote: Decodable {
+    let id: String
+    let text: String
+    let sender_name: String?
+}
+struct RichEntity: Decodable {
+    let offset: Int
+    let length: Int
+    var type: String? = nil
+    var url: String? = nil
+    var user_id: String? = nil
+}
+struct TelegramInvite: Decodable {
+    let title: String
+    let description: String?
+    let member_count: Int?
+    let is_channel: Bool
+}
+struct TelegramDestination: Decodable {
+    let chat: Chat?
+    let preview: TelegramInvite?
+    let message_id: String?
+    let pending: Bool?
+}
+struct Community: Decodable {
+    let chat: Chat
+    let title: String
+    let description: String?
+    let username: String?
+    let member_count: Int?
+    let online_count: Int?
+    let is_channel: Bool
+    let is_group: Bool
+    let is_member: Bool
+    let can_send: Bool
+    let can_join: Bool
+}
+struct GroupMembers: Decodable { let members: [Contact] }
+struct DraftMention: Equatable {
+    let offset: Int
+    let token: String
+    let userID: String
+    var length: Int { token.utf16.count }
+    var body: [String: Any] { ["offset": offset, "length": length, "user_id": userID] }
+    // Keep selected identities on edits outside the mention. Editing the mention
+    // itself turns it into ordinary text and never transfers an ID to new text.
+    func edited(range: NSRange, replacement: String) -> DraftMention? {
+        if NSMaxRange(range) <= offset {
+            return DraftMention(offset: offset + replacement.utf16.count - range.length, token: token, userID: userID)
+        }
+        return range.location >= offset + length ? self : nil
+    }
+    func matches(_ text: String) -> Bool {
+        offset >= 0 && offset <= text.utf16.count && length <= text.utf16.count - offset &&
+            (text as NSString).substring(with: NSRange(location: offset, length: length)) == token
+    }
+}
+struct MessageMedia: Decodable {
+    let kind: String
+    let title: String
+    let detail: String?
+    let url: String?
+    let size: Int?
+    let filename: String?
+    let duration: Int?
+    let preview: String?
+    let file: String?
+    let options: [String]?
+    let protected: Bool?
+    let spoiler: Bool?
+    let has_text: Bool?
+
+    init(kind: String, title: String = "", detail: String? = nil, url: String? = nil,
+         size: Int? = nil, filename: String? = nil, duration: Int? = nil,
+         preview: String? = nil, file: String? = nil, options: [String]? = nil,
+         protected: Bool? = nil, spoiler: Bool? = nil, has_text: Bool? = nil) {
+        self.kind = kind; self.title = title; self.detail = detail; self.url = url
+        self.size = size; self.filename = filename; self.duration = duration
+        self.preview = preview; self.file = file; self.options = options
+        self.protected = protected; self.spoiler = spoiler; self.has_text = has_text
+    }
+}
+struct MediaRangeReply: Decodable {
+    let token: String
+    let size: Int
+    let offset: Int
+    let data: String
+}
+
+
 struct Sticker: Decodable, Identifiable {
     let id: String
     let emoji: String
@@ -177,17 +284,22 @@ struct ProfileReply: Decodable {
     let user: Contact
     let bio: String?
     let avatar: String?
+    var bio_links: [RichEntity]? = nil
 }
 enum ProfileSource: Hashable {
     case contact(String)
     case chat(String)
     case username(String, String)
+    case handle(String)
+    case member(String, String)
 
     var body: [String: Any] {
         switch self {
         case .contact(let id): return ["user_id": id]
         case .chat(let id): return ["chat_id": id]
         case .username(let name, let id): return ["username": name, "expected_user_id": id]
+        case .handle(let name): return ["username": name]
+        case .member(let chat, let user): return ["chat_id": chat, "user_id": user]
         }
     }
     func accepts(_ user: Contact) -> Bool {
@@ -195,6 +307,8 @@ enum ProfileSource: Hashable {
         case .contact(let id): return id == user.id
         case .chat: return true // The server resolves the private peer from the chat.
         case .username(let name, let id): return user.id == id && user.username?.lowercased() == name.lowercased()
+        case .handle(let name): return user.username?.lowercased() == name.lowercased()
+        case .member(_, let id): return user.id == id
         }
     }
 }
@@ -203,6 +317,9 @@ struct Contact: Decodable, Identifiable {
     let id: String
     let display_name: String
     let username: String?
+    var status: String? = nil
+    var online: Bool? = nil
+    var handle: String { username.map { "@" + $0 } ?? display_name }
 }
 struct ContactsReply: Decodable { let contacts: [Contact] }
 struct ContactAddReply: Decodable { let contact: Contact }

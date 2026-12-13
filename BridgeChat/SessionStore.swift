@@ -10,6 +10,8 @@ import SwiftUI
     @Published var chats: [Chat] = []
     @Published var messages: [Message] = []
     @Published var chat: Chat?
+    @Published var jumpMessageID: String?
+    private var previousChats: [Chat] = []
     @Published var hasMore = false
     @Published var loadingChats = false
     @Published var loadingMessages = false
@@ -51,6 +53,7 @@ import SwiftUI
     private var pendingID: String?
     private var pendingChatID: String?
     private var pendingIsSticker = false
+    private var pendingContext = ""
     private var avatars: [ProfileSource: (data: Data?, deadline: TimeInterval)] = [:]
     private var stickerImages: [String: Data] = [:]
     private var activeImages = 0
@@ -339,6 +342,7 @@ import SwiftUI
             || path == "v1/contacts" || path.hasPrefix("v1/contacts/")
             || path == "v1/search" || path.hasPrefix("v1/search/")
             || path == "v1/profile" || path == "v1/avatar" || path == "v1/stickers" || path == "v1/stickers/image"
+            || path == "v1/media" || path.hasPrefix("v1/links/")
         if chatRequest && (phase != .ready || auth?.canChat != true) { throw CancellationError() }
         let requestEpoch = epoch, revision = authorizationRevision
         do {
@@ -359,6 +363,7 @@ import SwiftUI
 
     func open(_ selected: Chat) {
         guard phase == .ready, auth?.canChat == true else { return }
+        jumpMessageID = nil
         clearSearch()
         chatSelection = UUID()
         resumeChatID = nil; messagesRequest = nil; loadingMessages = false; errorMessage = nil
@@ -366,6 +371,8 @@ import SwiftUI
         Task { await refreshCurrentChat() }
     }
     func back() {
+        if let previous = previousChats.popLast() { open(previous); return }
+        jumpMessageID = nil
         chatSelection = UUID()
         chat = nil; messages = []; visibleIDs = []; sentReadIDs = []; resumeChatID = nil
         messagesRequest = nil; loadingMessages = false; hasMore = false; errorMessage = nil
@@ -419,7 +426,9 @@ import SwiftUI
             chatsRequest = nil; loadingChats = false
             if let pinned = pinned {
                 chats = chats.map { row in
-                    row.id == selected.id ? Chat(id: row.id, title: row.title, last_message: row.last_message, unread_count: row.unread_count, is_pinned: pinned) : row
+                    var updated = row
+                    if row.id == selected.id { updated.is_pinned = pinned }
+                    return updated
                 }.enumerated().sorted { lhs, rhs in
                     lhs.element.isPinned == rhs.element.isPinned ? lhs.offset < rhs.offset : lhs.element.isPinned
                 }.map { $0.element }
@@ -679,6 +688,7 @@ import SwiftUI
     }
     private func clearContactContent() {
         clearSearch()
+        previousChats.removeAll(); jumpMessageID = nil; pendingContext = ""
         avatars.removeAll(); stickerImages.removeAll()
         contacts = []; loadingContacts = false; contactsRequest = nil; contactsErrorMessage = nil
         cancelContactOpening()
@@ -722,6 +732,90 @@ import SwiftUI
         if visible { visibleIDs.insert(id) } else { visibleIDs.remove(id) }
     }
     func replaceVisible(_ ids: Set<String>) { visibleIDs = ids }
+    func community(_ id: String) async throws -> Community {
+        guard auth?.licenseKind == .exclusive, id.hasPrefix("-") else {
+            throw APIError(status: 403, message: "此账号未开通群组或频道。")
+        }
+        let info: Community = try await authorized("v1/chats/info", method: "POST", body: ["chat_id": id])
+        guard info.chat.id == id, info.is_group || info.is_channel else { throw CancellationError() }
+        return info
+    }
+    func groupMembers(_ id: String, query: String) async throws -> [Contact] {
+        guard auth?.licenseKind == .exclusive, id.hasPrefix("-") else { throw CancellationError() }
+        let result: GroupMembers = try await authorized("v1/chats/members", method: "POST",
+                                                      body: ["chat_id": id, "query": query])
+        try Task.checkCancellation()
+        return uniqueSearchItems(result.members.filter { validContactID($0.id) })
+    }
+    func resolveLink(_ url: String) async throws -> TelegramDestination {
+        try await authorized("v1/links/resolve", method: "POST", body: ["url": url])
+    }
+    func joinCommunity(title: String, url: String? = nil, chatID: String? = nil) async throws -> TelegramDestination {
+        guard auth?.licenseKind == .exclusive, (url == nil) != (chatID == nil) else { throw CancellationError() }
+        var body: [String: Any] = ["expected_title": title, "confirm": true]
+        if let url = url { body["url"] = url }
+        if let chatID = chatID { body["chat_id"] = chatID }
+        return try await authorized("v1/links/join", method: "POST", body: body)
+    }
+    func openDestination(_ result: TelegramDestination) throws {
+        try Task.checkCancellation()
+        guard foreground, !isExpired(), phase == .ready, auth?.licenseKind == .exclusive,
+              let destination = result.chat, destination.id.hasPrefix("-"),
+              (try? chatPath(destination.id)) != nil,
+              result.message_id.map({ validMessageID($0) }) ?? true else {
+            throw APIError(status: 0, message: "暂时无法打开这个群组或频道。")
+        }
+        if let current = chat, current.id != destination.id {
+            previousChats = Array((previousChats + [current]).suffix(8))
+        }
+        if chat?.id != destination.id { open(destination) }
+        else { chat = destination }
+        jumpMessageID = result.message_id
+    }
+    func messageWindow(chatID: String, messageID: String) async throws -> SearchContextReply {
+        guard validMessageID(messageID), (try? chatPath(chatID)) != nil else { throw CancellationError() }
+        let response: SearchContextReply = try await authorized("v1/search/context", method: "POST",
+                                         body: ["chat_id": chatID, "message_id": messageID])
+        guard response.chat.id == chatID, response.message_id == messageID,
+              response.messages.contains(where: { $0.id == messageID }),
+              response.messages.allSatisfy({ $0.chat_id == chatID && validMessageID($0.id) }) else {
+            throw APIError(status: 0, message: "原消息无法确认，可能已删除或不在当前范围内。")
+        }
+        return response
+    }
+    func loadMedia(_ message: Message, variant: String) async throws -> Data {
+        let invalid = APIError(status: 0, message: "暂时无法读取附件，请刷新会话或稍后重试。")
+        guard let media = message.media, media.protected != true,
+              let identity = auth?.contentIdentity, foreground, phase == .ready,
+              variant == "file" || (variant == "preview" && media.spoiler != true),
+              let reference = (variant == "file" ? media.file : media.preview),
+              reference.range(of: "^[A-Za-z0-9_-]{32}$", options: .regularExpression) != nil else { throw invalid }
+        let generation = epoch
+        let chunk = 320 * 1024, maximum = variant == "file" ? 20 * 1024 * 1024 : 320 * 1024
+        var bytes = Data(), total: Int?
+        try await beginImage()
+        defer { activeImages -= 1 }
+        repeat {
+            try Task.checkCancellation()
+            guard epoch == generation, foreground, phase == .ready, identity == auth?.contentIdentity,
+                  !isExpired() else { throw CancellationError() }
+            let arguments: [String: Any] = ["chat_id": message.chat_id, "message_id": message.id,
+                "variant": variant, "offset": bytes.count, "token": reference]
+            let part: MediaRangeReply = try await authorized("v1/media", method: "POST", body: arguments)
+            try Task.checkCancellation()
+            guard epoch == generation, foreground, phase == .ready, identity == auth?.contentIdentity,
+                  !isExpired() else { throw CancellationError() }
+            guard part.token == reference, part.offset == bytes.count, (1...maximum).contains(part.size),
+                  total == nil || part.size == total, bytes.count < part.size, part.data.utf8.count <= 450_000,
+                  let data = Data(base64Encoded: part.data), data.count == min(chunk, part.size - bytes.count)
+            else { throw invalid }
+            total = part.size
+            bytes.append(data)
+        } while total != bytes.count
+        return bytes
+    }
+
+
     func profile(_ source: ProfileSource) async throws -> ProfileReply {
         let result: ProfileReply = try await authorized("v1/profile", method: "POST", body: source.body)
         try Task.checkCancellation()
@@ -784,25 +878,36 @@ import SwiftUI
         stickerImages[id] = data
         return data
     }
-    func sendSticker(chatID: String, sticker: Sticker) async -> Bool {
+    func sendSticker(chatID: String, sticker: Sticker, replyTo: String? = nil) async -> Bool {
         guard chat?.id == chatID, validSticker(sticker.id) else { return false }
-        return await sendContent(sticker.id, isSticker: true)
+        return await sendContent(sticker.id, isSticker: true, replyTo: replyTo, mentions: [])
     }
-    func send(_ text: String) async -> Bool {
+    func send(_ text: String, replyTo: String? = nil, mentions: [DraftMention] = []) async -> Bool {
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, text.utf16.count <= 4096 else { return false }
-        return await sendContent(text, isSticker: false)
+        guard mentions.count <= 32, mentions.allSatisfy({ $0.matches(text) && validContactID($0.userID) }),
+              mentions.isEmpty || chat?.isGroup == true else {
+            errorMessage = "提及的成员信息已变化，请重新选择。"; return false
+        }
+        return await sendContent(text, isSticker: false, replyTo: replyTo, mentions: mentions)
     }
-    private func sendContent(_ text: String, isSticker: Bool) async -> Bool {
-        guard !busy, foreground, phase == .ready, auth?.canChat == true, let selected = chat else { return false }
+    private func sendContent(_ text: String, isSticker: Bool, replyTo: String?, mentions: [DraftMention]) async -> Bool {
+        guard !busy, foreground, phase == .ready, auth?.canChat == true, let selected = chat, selected.canCompose else { return false }
+        if let replyTo = replyTo, !validMessageID(replyTo) || !messages.contains(where: { $0.id == replyTo }) {
+            errorMessage = "原消息已不可用，请取消引用后重试。"; return false
+        }
         let operation = startBusy(); defer { finishBusy(operation) }
         let requestEpoch = epoch
         let selection = chatSelection
-        if pendingText != text || pendingIsSticker != isSticker || pendingChatID != selected.id || pendingID == nil {
+        let contextKey = (replyTo ?? "") + "|" + mentions.map { "\($0.userID):\($0.offset):\($0.length)" }.joined(separator: ",")
+        if pendingText != text || pendingIsSticker != isSticker || pendingChatID != selected.id || pendingID == nil || pendingContext != contextKey {
+            pendingContext = contextKey
             pendingIsSticker = isSticker
             pendingText = text; pendingChatID = selected.id; pendingID = UUID().uuidString.lowercased()
         }
         do {
-            let body = [(isSticker ? "sticker_id" : "text"): text, "request_id": pendingID!]
+            var body: [String: Any] = [(isSticker ? "sticker_id" : "text"): text, "request_id": pendingID!]
+            if let replyTo = replyTo { body["reply_to"] = replyTo }
+            if !mentions.isEmpty { body["mentions"] = mentions.map(\.body) }
             let result: Message = try await authorized(try chatPath(selected.id) + "/messages", method: "POST", body: body)
             guard chat?.id == selected.id, selection == chatSelection else { return false }
             guard result.chat_id == selected.id, result.outgoing else {
