@@ -218,7 +218,7 @@ for row in cases:
     try:
         with output.open('wb') as stdout, error_log.open('wb') as stderr:
             result = subprocess.run([str(root/'verify-preview'), str(artifacts/row['screenshot']), case],
-                                    stdout=stdout, stderr=stderr, timeout=150)
+                                    stdout=stdout, stderr=stderr, timeout=25)
         row['ocr_exit_code'] = result.returncode
         try:
             row['ocr'] = json.loads(output.read_text(encoding='utf-8'))
@@ -228,7 +228,7 @@ for row in cases:
             output.write_text(json.dumps(row['ocr'], indent=2), encoding='utf-8')
     except subprocess.TimeoutExpired:
         row['ocr_exit_code'] = -1
-        row['ocr'] = {'ok': False, 'case': case, 'error': 'OCR process exceeded the 150-second limit.'}
+        row['ocr'] = {'ok': False, 'case': case, 'error': 'OCR process exceeded the 25-second limit.'}
         output.write_text(json.dumps(row['ocr'], indent=2), encoding='utf-8')
     except OSError as error:
         row['ocr_exit_code'] = -1

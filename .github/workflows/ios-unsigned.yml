@@ -48,6 +48,23 @@ jobs:
           else
             bash build-unsigned.sh
           fi
+      - name: Upload unsigned IPA immediately after archive
+        if: ${{ steps.build.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: BridgeChat-iOS-unsigned-${{ github.run_number }}-${{ github.run_attempt }}
+          path: |
+            ${{ steps.build.outputs.artifact_dir }}/BridgeChat-*.ipa
+            ${{ steps.build.outputs.artifact_dir }}/BridgeChat-*.ipa.sha256
+            ${{ steps.build.outputs.artifact_dir }}/ipa-validation.json
+            ${{ steps.build.outputs.artifact_dir }}/build-environment.json
+            ${{ steps.build.outputs.artifact_dir }}/source-commit.txt
+            ${{ steps.build.outputs.artifact_dir }}/source-utf8-sha256.json
+            ${{ steps.build.outputs.artifact_dir }}/session-validation.txt
+            ${{ steps.build.outputs.artifact_dir }}/service-state-validation.txt
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
       - name: Verify native login in light, dark, compact and large type layouts
         shell: bash
         env:
@@ -73,11 +90,11 @@ jobs:
           else
             echo 'No isolated fixture host is included in this checkout.'
           fi
-      - name: Upload unsigned IPA and validation
+      - name: Upload screenshot validation
         if: always() && steps.build.outputs.artifact_dir != ''
         uses: actions/upload-artifact@v4
         with:
-          name: BridgeChat-iOS-unsigned-${{ github.run_number }}-${{ github.run_attempt }}
+          name: BridgeChat-iOS-previews-${{ github.run_number }}-${{ github.run_attempt }}
           path: ${{ steps.build.outputs.artifact_dir }}/*
           if-no-files-found: error
           retention-days: 14
