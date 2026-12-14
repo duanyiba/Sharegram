@@ -3,6 +3,19 @@ set -euo pipefail
 cd "$(dirname "$0")"
 artifact_dir="$1"
 build_root="$2"
+simctl_bounded() {
+  python3 - "$@" <<'PY'
+import subprocess, sys
+args = sys.argv[1:]
+limit = 90 if args[0] == 'install' else 45
+try:
+    result = subprocess.run(['xcrun', 'simctl', *args], timeout=limit)
+except subprocess.TimeoutExpired:
+    print(f'simctl {args[0]} exceeded {limit} seconds', file=sys.stderr)
+    sys.exit(124)
+sys.exit(result.returncode)
+PY
+}
 xcodebuild build -project BridgeChat.xcodeproj -scheme BridgeChat -configuration Debug \
   -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
   -derivedDataPath "$build_root/SimulatorData" CODE_SIGNING_ALLOWED=NO \
@@ -11,10 +24,10 @@ xcodebuild build -project BridgeChat.xcodeproj -scheme BridgeChat -configuration
 
 # Dedicated devices cannot inherit a signed-in session. These checks only change
 # normal locale, appearance and Dynamic Type settings, never authentication.
-xcrun simctl list runtimes -j > "$build_root/simulator-runtimes.json"
-xcrun simctl list devicetypes -j > "$build_root/simulator-types.json"
-xcrun simctl help ui > "$build_root/simctl-ui-help.txt" 2>&1
-xcrun simctl help io > "$build_root/simctl-io-help.txt" 2>&1
+simctl_bounded list runtimes -j > "$build_root/simulator-runtimes.json"
+simctl_bounded list devicetypes -j > "$build_root/simulator-types.json"
+simctl_bounded help ui > "$build_root/simctl-ui-help.txt" 2>&1
+simctl_bounded help io > "$build_root/simctl-io-help.txt" 2>&1
 cp "$build_root/simctl-io-help.txt" "$artifact_dir/simctl-io-help.txt"
 touch "$build_root/preview-created-devices.txt"
 cleanup() {
@@ -23,8 +36,14 @@ from pathlib import Path
 import json, subprocess, sys
 root = Path(sys.argv[1])
 results = []
+selection_path = root/'simulator-selection.json'
+selection = json.loads(selection_path.read_text()) if selection_path.exists() else {}
+preserved = (selection.get('standard') or {}).get('udid')
 for device in dict.fromkeys((root/'preview-created-devices.txt').read_text().splitlines()):
     if not device:
+        continue
+    if device == preserved:
+        results.append({'device': device, 'action': 'preserve_for_authenticated_previews'})
         continue
     for action in ('shutdown', 'delete'):
         try:
@@ -37,6 +56,8 @@ for device in dict.fromkeys((root/'preview-created-devices.txt').read_text().spl
 PY
 }
 trap cleanup EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
 
 python3 - "$build_root" "$artifact_dir" <<'PY'
 from pathlib import Path
@@ -48,7 +69,10 @@ runtimes = [r for r in json.loads((root/'simulator-runtimes.json').read_text())[
             and int(r['version'].split('.')[0]) >= minimum]
 if not runtimes:
     raise SystemExit(f'No available iOS {minimum}+ runtime; native glass screenshots are required.')
-runtimes.sort(key=lambda r: tuple(map(int, r['version'].split('.'))), reverse=True)
+# Use installed generic iOS runtimes, preferring a stable named iOS runtime.
+# No visionOS, watchOS or unavailable runtime can enter the candidate list.
+runtimes.sort(key=lambda r: (r.get('name', '').startswith('iOS '),
+                             tuple(map(int, r['version'].split('.')))), reverse=True)
 types = json.loads((root/'simulator-types.json').read_text())['devicetypes']
 phones = {d['name']: d for d in types if d['name'].startswith('iPhone')}
 created_path = root/'preview-created-devices.txt'
@@ -81,8 +105,12 @@ def record(role, name, result, stage, outcome=None, runtime=None):
     return item
 save_diagnostics()
 def create(role, candidates):
+    import time
     attempts = []
+    deadline = time.monotonic() + 210
     for name in dict.fromkeys(candidates):
+        if time.monotonic() >= deadline:
+            break
         if name not in phones:
             attempts.append(record(role, name, 'device_type_not_installed', 'select'))
             continue
@@ -90,10 +118,12 @@ def create(role, candidates):
         # Try every installed supported runtime for each preferred phone before
         # falling back to a different phone or a device with multiple displays.
         for runtime in runtimes:
+            if time.monotonic() >= deadline:
+                break
             try:
                 result = subprocess.run(['xcrun', 'simctl', 'create', f'BridgeChat-{role}-{os.getpid()}',
                                          phones[name]['identifier'], runtime['identifier']], text=True,
-                                        capture_output=True, timeout=30)
+                                        capture_output=True, timeout=min(20, max(1, deadline - time.monotonic())))
             except subprocess.TimeoutExpired as error:
                 attempts.append(record(role, name, 'create_timeout', 'create', error, runtime))
                 continue
@@ -106,9 +136,11 @@ def create(role, candidates):
             # create may accept a hardware/runtime combination that cannot boot.
             stage = 'boot'
             try:
-                subprocess.run(['xcrun', 'simctl', 'boot', device], check=True, text=True, capture_output=True, timeout=30)
+                subprocess.run(['xcrun', 'simctl', 'boot', device], check=True, text=True, capture_output=True,
+                               timeout=min(30, max(1, deadline - time.monotonic())))
                 stage = 'bootstatus'
-                subprocess.run(['xcrun', 'simctl', 'bootstatus', device, '-b'], check=True, text=True, capture_output=True, timeout=150)
+                subprocess.run(['xcrun', 'simctl', 'bootstatus', device, '-b'], check=True, text=True, capture_output=True,
+                               timeout=min(100, max(1, deadline - time.monotonic())))
             except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
                 attempts.append(record(role, name, 'could_not_boot', stage, error, runtime))
                 # Owned failed devices are cleaned by the bounded EXIT handler.
@@ -128,39 +160,37 @@ primary = create('standard', primary_names + fallback_names)
 selection = {'standard': primary, 'compact': None, 'compact_device_tested': False,
              'compact_substituted': False, 'compact_status': 'selection_pending'}
 save_selection(selection)
-small_phones = ['iPhone SE (3rd generation)', 'iPhone 13 mini', 'iPhone 12 mini']
-compact = create('compact', small_phones + ['iPhone 17e', 'iPhone 16e', 'iPhone 16', 'iPhone 15', primary['name']])
-substituted = compact['name'] not in small_phones
-selection.update(compact=compact, compact_device_tested=not substituted,
-                 compact_substituted=substituted, compact_status='substituted' if substituted else 'small_device_selected',
-                 compact_substitution_reason='No preferred SE/mini could boot; captured the reported supported iPhone instead.' if substituted else None,
-                 compact_note='Only an actually booted SE/mini counts as the small-screen device; substitutes never pass that requirement.')
+# Hosted runners can stall indefinitely while creating a second CoreSimulator.
+# Capture the compact layout on the verified standard device and report the
+# missing small-device test explicitly. The authenticated fixtures reuse it.
+compact = dict(primary)
+compact['role'] = 'standard_device_reused_for_compact_layout'
+selection.update(compact=compact, compact_device_tested=False,
+                 compact_substituted=True, compact_status='standard_device_reused',
+                 compact_substitution_reason='The compact layout used the already booted standard iPhone; no SE/mini simulator was created.',
+                 compact_note='A compact content-size capture on a standard iPhone is not a small-screen device test.')
 save_selection(selection)
 print(json.dumps(selection))
 PY
 
 standard="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["standard"]["udid"])' "$build_root/simulator-selection.json")"
 compact="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["compact"]["udid"])' "$build_root/simulator-selection.json")"
-for device in "$standard" "$compact"; do
-  xcrun simctl bootstatus "$device" -b
-  xcrun simctl install "$device" "$build_root/SimulatorData/Build/Products/Debug-iphonesimulator/BridgeChat.app"
-done
+simctl_bounded install "$standard" "$build_root/SimulatorData/Build/Products/Debug-iphonesimulator/BridgeChat.app"
 xcrun swiftc verify-frame.swift -o "$build_root/frame-check"
 
 capture() {
   local device="$1" role="$2" case_name="$3" appearance="$4" content_size="$5"
-  xcrun simctl bootstatus "$device" -b
-  xcrun simctl status_bar "$device" override --time '9:41' --dataNetwork wifi --wifiMode active --wifiBars 3 --batteryState charged --batteryLevel 100
-  xcrun simctl ui "$device" appearance "$appearance"
-  xcrun simctl ui "$device" content_size "$content_size"
-  xcrun simctl terminate "$device" app.bridgechat.ios >/dev/null 2>&1 || true
-  xcrun simctl launch "$device" app.bridgechat.ios -AppleLanguages '(zh-Hans)' -AppleLocale zh_CN
+  simctl_bounded status_bar "$device" override --time '9:41' --dataNetwork wifi --wifiMode active --wifiBars 3 --batteryState charged --batteryLevel 100
+  simctl_bounded ui "$device" appearance "$appearance"
+  simctl_bounded ui "$device" content_size "$content_size"
+  simctl_bounded terminate "$device" app.bridgechat.ios >/dev/null 2>&1 || true
+  simctl_bounded launch "$device" app.bridgechat.ios -AppleLanguages '(zh-Hans)' -AppleLocale zh_CN
   sleep 4
   # Wait for two consecutive app frames. A launched process can briefly show
   # only the system status bar, particularly after switching to dark mode.
   local attempt stable=0
   for attempt in 1 2 3 4 5 6 7 8 9 10; do
-    xcrun simctl io "$device" screenshot --display=1 "$artifact_dir/ios-login-$case_name.png"
+    simctl_bounded io "$device" screenshot --display=1 "$artifact_dir/ios-login-$case_name.png"
     if "$build_root/frame-check" "$artifact_dir/ios-login-$case_name.png"; then
       stable=$((stable + 1))
       if (( stable >= 2 )); then break; fi
@@ -180,7 +210,7 @@ root, artifacts = map(Path, sys.argv[1:3])
 role, case, appearance, size = sys.argv[3:]
 device = json.loads((root/'simulator-selection.json').read_text())[role]
 def actual(setting):
-    return subprocess.check_output(['xcrun', 'simctl', 'ui', device['udid'], setting], text=True).strip()
+    return subprocess.check_output(['xcrun', 'simctl', 'ui', device['udid'], setting], text=True, timeout=30).strip()
 row = {'case': case, 'role': role, 'device': device['name'], 'runtime': device['runtime_version'],
        'screenshot_display': 1,
        'appearance': appearance, 'content_size': size, 'actual_appearance': actual('appearance'),

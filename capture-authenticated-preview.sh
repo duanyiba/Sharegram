@@ -3,7 +3,47 @@ set -euo pipefail
 cd "$(dirname "$0")"
 artifact_dir="$1"
 build_root="$2"
-xcrun simctl help io > "$artifact_dir/fixture-simctl-io-help.txt" 2>&1
+device="$(python3 - "$build_root/simulator-selection.json" <<'PY'
+import json, sys
+selection = json.load(open(sys.argv[1]))
+assert selection['standard']['udid'] == selection['compact']['udid']
+assert selection['compact_device_tested'] is False
+print(selection['standard']['udid'])
+PY
+)"
+simctl_bounded() {
+  python3 - "$@" <<'PY'
+import subprocess, sys
+args = sys.argv[1:]
+limit = 90 if args[0] in ('bootstatus', 'install') else 45
+try:
+    result = subprocess.run(['xcrun', 'simctl', *args], timeout=limit)
+except subprocess.TimeoutExpired:
+    print(f'simctl {args[0]} exceeded {limit} seconds', file=sys.stderr)
+    sys.exit(124)
+sys.exit(result.returncode)
+PY
+}
+cleanup() {
+  python3 - "$device" "$artifact_dir" <<'PY'
+from pathlib import Path
+import json, subprocess, sys
+device, artifacts = sys.argv[1:]
+results = []
+for action in ('shutdown', 'delete'):
+    try:
+        result = subprocess.run(['xcrun', 'simctl', action, device], capture_output=True, text=True, timeout=45)
+        results.append({'device': device, 'action': action, 'returncode': result.returncode,
+                        'stderr': result.stderr[-500:]})
+    except subprocess.TimeoutExpired:
+        results.append({'device': device, 'action': action, 'timeout_seconds': 45})
+(Path(artifacts)/'fixture-cleanup.json').write_text(json.dumps(results, indent=2), encoding='utf-8')
+PY
+}
+trap cleanup EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
+simctl_bounded help io > "$artifact_dir/fixture-simctl-io-help.txt" 2>&1
 
 # This separate simulator-only host renders the real views with isolated data.
 # It never modifies the production target, calls login, or saves a real token.
@@ -218,28 +258,20 @@ xcodebuild build -project "$build_root/FixtureProject/BridgeChat.xcodeproj" -sch
 # simctl launch can return before the first rendered SwiftUI frame. Ignore
 # the status bar and home indicator and require real high-contrast content.
 xcrun swiftc verify-frame.swift -o "$build_root/frame-check"
-device_type="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["standard"]["device_type"])' "$build_root/simulator-selection.json")"
-runtime="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["standard"]["runtime"])' "$build_root/simulator-selection.json")"
-device="$(xcrun simctl create "BridgeChat-fixture-$$" "$device_type" "$runtime")"
-cleanup() {
-  xcrun simctl shutdown "$device" >/dev/null 2>&1 || true
-  xcrun simctl delete "$device" >/dev/null 2>&1 || true
-}
-trap cleanup EXIT
 prepare_preview() {
-  xcrun simctl bootstatus "$device" -b || return 1
-  xcrun simctl status_bar "$device" override --time '9:41' --dataNetwork wifi --wifiMode active --wifiBars 3 --batteryState charged --batteryLevel 100 || return 1
-  xcrun simctl install "$device" "$build_root/FixtureData/Build/Products/Debug-iphonesimulator/BridgeChat.app" || return 1
+  simctl_bounded bootstatus "$device" -b || return 1
+  simctl_bounded status_bar "$device" override --time '9:41' --dataNetwork wifi --wifiMode active --wifiBars 3 --batteryState charged --batteryLevel 100 || return 1
+  simctl_bounded install "$device" "$build_root/FixtureData/Build/Products/Debug-iphonesimulator/BridgeChat.app" || return 1
 }
 capture_fixture() {
   local screen="$1" appearance="$2"
-  xcrun simctl ui "$device" appearance "$appearance" || return 1
-  xcrun simctl terminate "$device" app.bridgechat.ios.preview >/dev/null 2>&1 || true
-  SIMCTL_CHILD_BRIDGECHAT_FIXTURE_SCREEN="$screen" xcrun simctl launch "$device" app.bridgechat.ios.preview -AppleLanguages '(zh-Hans)' -AppleLocale zh_CN || return 1
+  simctl_bounded ui "$device" appearance "$appearance" || return 1
+  simctl_bounded terminate "$device" app.bridgechat.ios.preview >/dev/null 2>&1 || true
+  SIMCTL_CHILD_BRIDGECHAT_FIXTURE_SCREEN="$screen" simctl_bounded launch "$device" app.bridgechat.ios.preview -AppleLanguages '(zh-Hans)' -AppleLocale zh_CN || return 1
   sleep 3
   local attempt first=0
   for attempt in 1 2 3 4 5 6 7 8; do
-    xcrun simctl io "$device" screenshot --display=1 "$build_root/fixture-$screen.png" || return 1
+    simctl_bounded io "$device" screenshot --display=1 "$build_root/fixture-$screen.png" || return 1
     if "$build_root/frame-check" "$build_root/fixture-$screen.png"; then
       if [[ "$first" == 1 ]]; then
         cp "$build_root/fixture-$screen.png" "$artifact_dir/ios-fixture-$screen.png" || return 1
@@ -262,9 +294,9 @@ for screen in chat-compose chat-voice chat-multi chat-forward chat-gallery chat-
   until capture_fixture "$screen" "$appearance"; do
     recoveries=$((recoveries + 1))
     if (( recoveries > 3 )); then echo "Failed to capture $screen after simulator recovery" >&2; exit 1; fi
-    echo "Simulator interrupted during $screen, booting a fresh fixture device ($recoveries/3)"
-    cleanup
-    device="$(xcrun simctl create "BridgeChat-fixture-$$-$recoveries" "$device_type" "$runtime")"
+    echo "Simulator interrupted during $screen, restarting the preserved fixture device ($recoveries/3)"
+    simctl_bounded shutdown "$device" || true
+    simctl_bounded boot "$device" || true
     prepare_preview
   done
 done
