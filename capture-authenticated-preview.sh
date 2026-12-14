@@ -20,7 +20,8 @@ prefix, views = original.split('struct RootScreen: View {', 1)
 assert '@main @MainActor struct BridgeChatApp' in prefix
 marker = '@State private var tab: MainTab = .chats'
 assert views.count(marker) == 1
-assert views.count('.onAppear { viewIsActive = true }') == 1
+chat_appearance = '.onAppear { viewIsActive = true }\n        .onDisappear {\n            viewIsActive = false; visibleLifecycle = UUID(); store.replaceVisible([])'
+assert views.count(chat_appearance) == 1
 assert views.count('let result = try await store.loadStickers(animated: choice == 2)') == 1
 assert views.count('@State private var choice = 0') == 1
 views = views.replace(marker, '@State private var tab: MainTab = ProcessInfo.processInfo.environment["BRIDGECHAT_FIXTURE_SCREEN", default: ""].contains("settings") ? .settings : ProcessInfo.processInfo.environment["BRIDGECHAT_FIXTURE_SCREEN", default: ""].contains("contacts") ? .contacts : .chats')
@@ -41,12 +42,14 @@ views = views.replace('@State private var activationFailure: String?', '@State p
 views = views.replace('@State private var selection: ComposerSelection?', '@State private var selection: ComposerSelection? = ProcessInfo.processInfo.environment["BRIDGECHAT_FIXTURE_SCREEN"] == "chat-compose" ? (try? ComposerReader.photo(UIImage(data: FixtureApp.picture("🌅"))!)) : nil')
 views = views.replace('@State private var selecting = false', '@State private var selecting = ProcessInfo.processInfo.environment["BRIDGECHAT_FIXTURE_SCREEN"] == "chat-multi"')
 views = views.replace('@State private var selectedIDs = Set<String>()', '@State private var selectedIDs = ProcessInfo.processInfo.environment["BRIDGECHAT_FIXTURE_SCREEN"] == "chat-multi" ? Set(["2","4"]) : Set<String>()')
-views = views.replace('.onAppear { viewIsActive = true }', '''.onAppear {
+views = views.replace(chat_appearance, '''.onAppear {
             viewIsActive = true
             let screen = ProcessInfo.processInfo.environment["BRIDGECHAT_FIXTURE_SCREEN"] ?? ""
             if screen == "chat-edit" { DispatchQueue.main.async { startEditing(store.messages[1]) } }
             if screen == "chat-delete-confirm" { DispatchQueue.main.async { requestDelete([store.messages[1]]) } }
-        }''')
+        }
+        .onDisappear {
+            viewIsActive = false; visibleLifecycle = UUID(); store.replaceVisible([])''')
 host = r'''import SwiftUI
 import UIKit
 @main @MainActor struct FixtureApp: App {
