@@ -145,6 +145,7 @@ for device in "$standard" "$compact"; do
   xcrun simctl bootstatus "$device" -b
   xcrun simctl install "$device" "$build_root/SimulatorData/Build/Products/Debug-iphonesimulator/BridgeChat.app"
 done
+xcrun swiftc verify-frame.swift -o "$build_root/frame-check"
 
 capture() {
   local device="$1" role="$2" case_name="$3" appearance="$4" content_size="$5"
@@ -155,7 +156,23 @@ capture() {
   xcrun simctl terminate "$device" app.bridgechat.ios >/dev/null 2>&1 || true
   xcrun simctl launch "$device" app.bridgechat.ios -AppleLanguages '(zh-Hans)' -AppleLocale zh_CN
   sleep 4
-  xcrun simctl io "$device" screenshot --display=1 "$artifact_dir/ios-login-$case_name.png"
+  # Wait for two consecutive app frames. A launched process can briefly show
+  # only the system status bar, particularly after switching to dark mode.
+  local attempt stable=0
+  for attempt in 1 2 3 4 5 6 7 8 9 10; do
+    xcrun simctl io "$device" screenshot --display=1 "$artifact_dir/ios-login-$case_name.png"
+    if "$build_root/frame-check" "$artifact_dir/ios-login-$case_name.png"; then
+      stable=$((stable + 1))
+      if (( stable >= 2 )); then break; fi
+    else
+      stable=0
+    fi
+    sleep 1
+  done
+  if (( stable < 2 )); then
+    echo "Login screen did not render two stable app frames: $case_name" >&2
+    return 1
+  fi
   python3 - "$build_root" "$artifact_dir" "$role" "$case_name" "$appearance" "$content_size" <<'PY'
 from pathlib import Path
 import json, subprocess, sys

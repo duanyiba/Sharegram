@@ -12,6 +12,7 @@ on:
       - 'build-unsigned.sh'
       - 'verify-unsigned-ipa.py'
       - 'verify-encoding.py'
+      - 'verify-frame.swift'
       - 'source-utf8-sha256.json'
       - 'capture-preview.sh'
       - 'capture-authenticated-preview.sh'

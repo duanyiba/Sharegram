@@ -881,6 +881,12 @@ private struct VisibleFrames: PreferenceKey {
     static var defaultValue: [String: CGRect] = [:]
     static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) { value.merge(nextValue(), uniquingKeysWith: { _, last in last }) }
 }
+private struct ComposerDraft {
+    let text: String
+    let mentions: [DraftMention]
+    let replying: Message?
+    let cursor: Int
+}
 struct ChatScreen: View {
     @EnvironmentObject private var store: SessionStore
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -898,6 +904,11 @@ struct ChatScreen: View {
     @State private var showMedia = false
     @State private var openedMedia: Message?
     @State private var plan: MessagePlan?
+    @State private var editing: Message?
+    @State private var previousDraft: ComposerDraft?
+    @State private var actionBusy = false
+    @State private var deleting: [Message] = []
+    @State private var deletePrompt = false
     @State private var reacting: Message?
     @State private var reactionBusy = false
     @State private var operationNotice: String?
@@ -922,10 +933,14 @@ struct ChatScreen: View {
     @State private var firstVisibleID: String?
     private let bottomID = "message-list-bottom"
     private var canCompose: Bool {
-        writable && !store.busy && sendingStickerID == nil && store.chat?.id == chat.id && store.auth?.canChat == true
+        writable && !store.busy && !actionBusy && sendingStickerID == nil && store.chat?.id == chat.id && store.auth?.canChat == true
     }
     private var writable: Bool { chat.canCompose && community?.can_send != false }
-    private var canSend: Bool { canCompose && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && text.utf16.count <= 4096 }
+    private var composerLimit: Int { editing?.edit_kind == "caption" ? 1024 : 4096 }
+    private var canSend: Bool {
+        canCompose && (editing?.edit_kind == "caption" || !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            && text.utf16.count <= composerLimit
+    }
     private var isPrivateChat: Bool { (Int64(chat.id) ?? 0) > 0 }
 
     init(chat: Chat, backTitle: String = "聊天") { self.chat = chat; self.backTitle = backTitle }
@@ -1016,9 +1031,17 @@ struct ChatScreen: View {
             // or sticker picker must never count as visible for read receipts.
             VStack(spacing: 0) {
                 timeline
+                    .alert("删除或撤回", isPresented: $deletePrompt) {
+                        Button("仅为自己删除", role: .destructive) { performDelete(revoke: false) }
+                        Button("为所有人撤回", role: .destructive) { performDelete(revoke: true) }
+                        Button("取消", role: .cancel) { deleting = [] }
+                    } message: {
+                        Text("将处理所选的 \(deleting.count) 条已发送消息。撤回会尝试从双方聊天中删除，操作无法撤销。")
+                    }
                 if selecting { selectionBar } else if writable {
+                    if let target = editing { editBanner(target) }
                     if let target = replying { replyBanner(target) }
-                    if let token = activeMention { suggestionsList(token) }
+                    if editing == nil, let token = activeMention { suggestionsList(token) }
                     composer
                 } else {
                     Button { groupProfile = true } label: {
@@ -1027,8 +1050,9 @@ struct ChatScreen: View {
                             .frame(maxWidth: .infinity, minHeight: 46).modifier(GlassSurface(radius: 24))
                     }.padding(.horizontal, 14).padding(.vertical, 8)
                 }
-                if showingStickers && writable {
+                if showingStickers && writable && editing == nil {
                     StickerPalette(sendingID: sendingStickerID, onSelect: sendSticker,
+                                   onEmoji: insertEmoji,
                                    onClose: { showingStickers = false })
                         .frame(height: min(320, max(140, available.size.height * 0.38)))
                         .transition(.move(edge: .bottom).combined(with: .opacity))
@@ -1094,7 +1118,8 @@ struct ChatScreen: View {
         .onChange(of: scenePhase) {
             if $0 == .background {
                 viewIsActive = false; visibleLifecycle = UUID(); showingProfile = false
-                endSelection(); plan = nil; attachment = nil; openedMedia = nil; showMedia = false
+                endSelection(); plan = nil; deleting = []; deletePrompt = false
+                attachment = nil; openedMedia = nil; showMedia = false
                 clearDraft(); store.replaceVisible([])
             } else if $0 == .active {
                 viewIsActive = true
@@ -1135,14 +1160,16 @@ struct ChatScreen: View {
         VStack(spacing: 8) {
             ErrorNotice()
             HStack(alignment: .bottom, spacing: 3) {
-                attachmentMenu
+                attachmentMenu.disabled(editing != nil)
                 ZStack(alignment: .topLeading) {
                     if text.isEmpty {
-                        Text("消息").font(.body).foregroundColor(.secondary).padding(.horizontal, 12).padding(.top, 10).allowsHitTesting(false)
+                        Text(editing == nil ? "消息" : (editing?.edit_kind == "caption" ? "编辑说明" : "编辑消息"))
+                            .font(.body).foregroundColor(.secondary)
+                            .padding(.horizontal, 12).padding(.top, 10).allowsHitTesting(false)
                     }
                     ComposerTextView(text: $text, focused: $composerFocused, height: $composerHeight,
                                      cursor: $cursor, requestedCaret: $requestedCaret, mentions: $mentions)
-                        .frame(height: composerHeight).accessibilityIdentifier("chat.composer")
+                        .frame(height: composerHeight).disabled(actionBusy).accessibilityIdentifier("chat.composer")
                 }.frame(maxWidth: .infinity)
                 Button {
                     composerFocused = false
@@ -1154,10 +1181,10 @@ struct ChatScreen: View {
                         .frame(width: 44, height: 44).contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .disabled(store.auth?.canChat != true)
+                .disabled(store.auth?.canChat != true || editing != nil)
                 .accessibilityLabel(showingStickers ? "收起贴纸" : "选择贴纸")
                 .accessibilityIdentifier("chat.stickers")
-                if text.isEmpty && !showingStickers {
+                if text.isEmpty && !showingStickers && editing == nil {
                     Button { attach(.voice) } label: {
                         Image(systemName: "mic.fill").font(.system(size: 20, weight: .medium))
                             .frame(width: 44, height: 44).foregroundColor(.white)
@@ -1166,16 +1193,18 @@ struct ChatScreen: View {
                 } else {
                 Button(action: send) {
                     Group {
-                        if store.busy && sendingStickerID == nil { ProgressView().tint(.white) }
-                        else { Image(systemName: "arrow.up").font(.system(size: 19, weight: .bold)) }
+                        if (store.busy || actionBusy) && sendingStickerID == nil { ProgressView().tint(.white) }
+                        else { Image(systemName: editing == nil ? "arrow.up" : "checkmark").font(.system(size: 19, weight: .bold)) }
                     }.foregroundColor(.white).frame(width: 44, height: 44)
-                        .background(canSend || (store.busy && sendingStickerID == nil) ? ChatTheme.actionFill : Color(.tertiaryLabel), in: Circle())
-                }.buttonStyle(.plain).disabled(!canSend).accessibilityLabel("发送消息").accessibilityIdentifier("chat.send")
+                        .background(canSend || ((store.busy || actionBusy) && sendingStickerID == nil) ? ChatTheme.actionFill : Color(.tertiaryLabel), in: Circle())
+                }.buttonStyle(.plain).disabled(!canSend)
+                    .accessibilityLabel(editing == nil ? "发送消息" : "保存修改")
+                    .accessibilityIdentifier(editing == nil ? "chat.send" : "chat.saveEdit")
                 }
             }.padding(6).modifier(GlassSurface(radius: 28))
-            if text.utf16.count > 3600 {
-                Text("\(text.utf16.count) / 4096").font(.caption2).monospacedDigit()
-                    .foregroundColor(text.utf16.count > 4096 ? .red : .secondary).frame(maxWidth: .infinity, alignment: .trailing)
+            if text.utf16.count > (editing == nil ? 3600 : 800) {
+                Text("\(text.utf16.count) / \(composerLimit)").font(.caption2).monospacedDigit()
+                    .foregroundColor(text.utf16.count > composerLimit ? .red : .secondary).frame(maxWidth: .infinity, alignment: .trailing)
             }
         }.padding(.horizontal, 12).padding(.top, 7).padding(.bottom, 8)
     }
@@ -1205,6 +1234,7 @@ struct ChatScreen: View {
     }
     private func send() {
         guard canSend else { return }
+        if editing != nil { saveEdit(); return }
         let outgoing = text, references = mentions, quote = replying?.id
         Task {
             guard store.chat?.id == chat.id else { return }
@@ -1215,7 +1245,7 @@ struct ChatScreen: View {
         }
     }
     private func sendSticker(_ sticker: Sticker) {
-        guard canCompose, showingStickers, viewIsActive, scenePhase == .active else { return }
+        guard canCompose, editing == nil, showingStickers, viewIsActive, scenePhase == .active else { return }
         let lifecycle = visibleLifecycle
         sendingStickerID = sticker.id
         let quote = replying?.id
@@ -1233,6 +1263,7 @@ struct ChatScreen: View {
     }
     private func clearDraft() {
         replying = nil; mentions = []; cursor = 0; requestedCaret = nil; suggestions = []
+        editing = nil; previousDraft = nil; deleting = []; deletePrompt = false
         memberProfile = nil; groupProfile = false; quoteID = nil
         text = ""; composerFocused = false; showingStickers = false; visibleIncoming = []
     }
@@ -1289,6 +1320,13 @@ private struct MessageBubble: View {
                     metadata.padding(.horizontal, 9).padding(.vertical, 4)
                         .background(ChatTheme.surface.opacity(0.9), in: Capsule())
                 }
+            } else if message.media?.kind == "photo" {
+                VStack(alignment: message.outgoing ? .trailing : .leading, spacing: 4) {
+                    authorAndQuote
+                    MessageMediaView(message: message)
+                    metadata.padding(.horizontal, 9).padding(.vertical, 4)
+                        .background(ChatTheme.surface.opacity(0.9), in: Capsule())
+                }
             } else {
                 VStack(alignment: .trailing, spacing: 5) {
                     authorAndQuote
@@ -1334,13 +1372,35 @@ private struct MessageBubble: View {
     }
 }
 
+private struct BundledEmoji: Identifiable {
+    let code: String
+    let symbol: String
+    var id: String { code }
+
+    static let items: [BundledEmoji] = [
+        .init(code: "1f600", symbol: "😀"), .init(code: "1f602", symbol: "😂"),
+        .init(code: "1f60a", symbol: "😊"), .init(code: "1f60d", symbol: "😍"),
+        .init(code: "1f970", symbol: "🥰"), .init(code: "1f618", symbol: "😘"),
+        .init(code: "1f60e", symbol: "😎"), .init(code: "1f97a", symbol: "🥺"),
+        .init(code: "1f62d", symbol: "😭"), .init(code: "1f622", symbol: "😢"),
+        .init(code: "1f621", symbol: "😡"), .init(code: "1f914", symbol: "🤔"),
+        .init(code: "1f44d", symbol: "👍"), .init(code: "1f44e", symbol: "👎"),
+        .init(code: "1f44f", symbol: "👏"), .init(code: "1f64f", symbol: "🙏"),
+        .init(code: "1f389", symbol: "🎉"), .init(code: "1f525", symbol: "🔥"),
+        .init(code: "2764", symbol: "❤️"), .init(code: "1f339", symbol: "🌹"),
+        .init(code: "1f44b", symbol: "👋"), .init(code: "1f431", symbol: "🐱"),
+        .init(code: "1f43c", symbol: "🐼"), .init(code: "1f4a9", symbol: "💩")
+    ]
+}
+
 private struct StickerPalette: View {
     @EnvironmentObject private var store: SessionStore
     let sendingID: String?
     let onSelect: (Sticker) -> Void
+    let onEmoji: (String) -> Void
     let onClose: () -> Void
     @State private var stickers: [Sticker] = []
-    @State private var animated = false
+    @State private var choice = 0
     @State private var loading = true
     @State private var failed = false
     @State private var attempt = 0
@@ -1350,18 +1410,42 @@ private struct StickerPalette: View {
             HStack {
                 Text("贴纸").font(.headline)
                 Spacer()
-                Picker("类型", selection: $animated) {
-                    Text("静态").tag(false)
-                    Text("动态").tag(true)
-                }.pickerStyle(.segmented).frame(maxWidth: 160).disabled(sendingID != nil)
-                .onChange(of: animated) { _ in stickers = []; loading = true; attempt += 1 }
+                Picker("类型", selection: $choice) {
+                    Text("小表情").tag(0)
+                    Text("静态").tag(1)
+                    Text("动态").tag(2)
+                }.pickerStyle(.segmented).frame(maxWidth: 210).disabled(sendingID != nil)
+                .onChange(of: choice) { _ in stickers = []; loading = true; failed = false; attempt += 1 }
                 Spacer()
                 Button(action: onClose) {
                     Image(systemName: "xmark.circle.fill").font(.title3).foregroundColor(.secondary)
                         .frame(width: 44, height: 44)
                 }.accessibilityLabel("收起贴纸")
             }.padding(.leading, 20).padding(.trailing, 8)
-            if loading {
+            if choice == 0 {
+                ScrollView {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 52, maximum: 72), spacing: 8)], spacing: 8) {
+                        ForEach(BundledEmoji.items) { item in
+                            Button { onEmoji(item.symbol) } label: {
+                                Image("emoji-\(item.code)")
+                                    .resizable().interpolation(.high).scaledToFit()
+                                    .frame(width: 42, height: 42).frame(maxWidth: .infinity, minHeight: 54)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain).disabled(store.busy || store.auth?.canChat != true)
+                            .accessibilityLabel("输入表情 \(item.symbol)")
+                        }
+                    }.padding(.horizontal, 14).padding(.vertical, 10)
+                    VStack(spacing: 2) {
+                        Text("Twemoji v17.0.3 图案 © Twitter 与贡献者 · 原样使用")
+                            .foregroundColor(.secondary)
+                        HStack(spacing: 10) {
+                            Link("来源", destination: URL(string: "https://github.com/jdecked/twemoji")!)
+                            Link("CC BY 4.0 许可", destination: URL(string: "https://creativecommons.org/licenses/by/4.0/")!)
+                        }
+                    }.font(.caption2).padding(.bottom, 9)
+                }
+            } else if loading {
                 ProgressView("正在加载贴纸…").font(.footnote).frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if stickers.isEmpty {
                 VStack(spacing: 4) {
@@ -1384,11 +1468,12 @@ private struct StickerPalette: View {
         .background(ChatTheme.surface, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
         .padding(.horizontal, 8)
         .task(id: attempt) {
+            guard choice != 0 else { return }
             guard stickers.isEmpty else { return }
             loading = true; failed = false
             defer { if !Task.isCancelled { loading = false } }
             do {
-                let result = try await store.loadStickers(animated: animated)
+                let result = try await store.loadStickers(animated: choice == 2)
                 guard !Task.isCancelled else { return }
                 stickers = result
             } catch {
@@ -1654,7 +1739,7 @@ struct AccountScreen: View {
                 } header: { Text("服务状态") }
             }
             Section {
-                settingsValue("当前版本", symbol: "app.badge", value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.6.2")
+                settingsValue("当前版本", symbol: "app.badge", value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.8.0")
                 Button {
                     checkingUpdate = true
                     Task { await store.checkUpdate(); checkingUpdate = false }
@@ -1923,7 +2008,8 @@ private extension ChatScreen {
         }
     }
     func reply(_ message: Message) {
-        guard writable else { return }
+        guard writable, !actionBusy else { return }
+        if editing != nil { finishEditing() }
         replying = message
         showingStickers = false
         composerFocused = true
@@ -1968,8 +2054,22 @@ private extension ChatScreen {
         }.padding(.leading, 14).padding(.trailing, 4).padding(.vertical, 5)
             .background(ChatTheme.surface, in: RoundedRectangle(cornerRadius: 16)).padding(.horizontal, 12)
     }
+    func editBanner(_ target: Message) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "pencil").foregroundColor(ChatTheme.accent)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(target.edit_kind == "caption" ? "编辑说明" : "编辑消息")
+                    .font(.subheadline.weight(.semibold)).foregroundColor(ChatTheme.accent)
+                Text(target.snippet).font(.subheadline).foregroundColor(.secondary).lineLimit(1)
+            }.frame(maxWidth: .infinity, alignment: .leading)
+            Button { finishEditing() } label: {
+                Image(systemName: "xmark.circle.fill").foregroundColor(.secondary).frame(width: 44, height: 44)
+            }.disabled(actionBusy).accessibilityLabel("取消编辑")
+        }.padding(.leading, 14).padding(.trailing, 4).padding(.vertical, 5)
+            .background(ChatTheme.surface, in: RoundedRectangle(cornerRadius: 16)).padding(.horizontal, 12)
+    }
     var activeMention: String? {
-        guard chat.isGroup, writable, !showingStickers, cursor >= 1, cursor <= text.utf16.count else { return nil }
+        guard chat.isGroup, writable, editing == nil, !showingStickers, cursor >= 1, cursor <= text.utf16.count else { return nil }
         let range = NSRange(location: 0, length: cursor)
         guard let prefixRange = Range(range, in: text) else { return nil }
         let prefix = String(text[prefixRange].suffix(66))
@@ -2023,6 +2123,19 @@ private extension ChatScreen {
         mentions = next.sorted { $0.offset < $1.offset }
         text = updated; cursor = range.location + replacement.utf16.count; requestedCaret = cursor
         suggestions = []; memberNotice = nil; showingStickers = false; composerFocused = true
+    }
+    func insertEmoji(_ symbol: String) {
+        guard canCompose, text.utf16.count + symbol.utf16.count <= 4096 else { return }
+        let range = NSRange(location: min(max(cursor, 0), text.utf16.count), length: 0)
+        guard let target = Range(range, in: text) else { return }
+        var updated = text
+        updated.replaceSubrange(target, with: symbol)
+        mentions = mentions.compactMap { $0.edited(range: range, replacement: symbol) }
+        text = updated
+        cursor = range.location + symbol.utf16.count
+        requestedCaret = cursor
+        showingStickers = false
+        composerFocused = true
     }
 }
 
@@ -3265,7 +3378,7 @@ private struct AnimatedArtwork: UIViewRepresentable {
 }
 
 private struct MessagePlan: Identifiable {
-    enum Operation { case forward, delete, edit, save, bookmarks }
+    enum Operation { case forward, save, bookmarks }
     let id = UUID()
     let operation: Operation
     let messages: [Message]
@@ -3277,7 +3390,7 @@ private struct MessagePlan: Identifiable {
 private extension ChatScreen {
     var coveringMessages: Bool {
         showingProfile || groupProfile || memberProfile != nil || quoteID != nil || showMedia ||
-        openedMedia != nil || attachment != nil || plan != nil || reacting != nil
+        openedMedia != nil || attachment != nil || plan != nil || reacting != nil || deletePrompt
     }
     func pauseReading() {
         composerFocused = false; showingStickers = false
@@ -3294,7 +3407,7 @@ private extension ChatScreen {
         }.accessibilityLabel("发送附件").disabled(!canCompose)
     }
     func attach(_ source: AttachmentSource) {
-        guard canCompose else { return }
+        guard canCompose, editing == nil else { return }
         pauseReading(); attachment = source
     }
     var chatOptions: some View {
@@ -3341,9 +3454,9 @@ private extension ChatScreen {
                 .disabled(items.isEmpty).accessibilityLabel("收藏所选")
             Button { presentPlan(.forward, items) } label: { Image(systemName: "arrowshape.turn.up.right").frame(width: 44, height: 44) }
                 .disabled(items.isEmpty).accessibilityLabel("转发所选")
-            Button(role: .destructive) { presentPlan(.delete, items) } label: {
+            Button(role: .destructive) { requestDelete(items) } label: {
                 Image(systemName: "trash").frame(width: 44, height: 44)
-            }.disabled(items.isEmpty || !items.allSatisfy(\.outgoing) || chat.isChannel)
+            }.disabled(items.isEmpty || !items.allSatisfy({ $0.outgoing && $0.status == "sent" }) || chat.isChannel)
                 .accessibilityLabel("删除我发送的消息")
         }.padding(5).modifier(GlassSurface(radius: 26)).padding(10)
     }
@@ -3399,19 +3512,97 @@ private extension ChatScreen {
             } catch { showError(error) }
         }
     }
+    func startEditing(_ message: Message) {
+        guard canCompose, message.outgoing, message.status == "sent", message.edit_kind != nil,
+              !chat.isChannel, store.messages.contains(where: { $0.id == message.id && $0.text == message.text }) else { return }
+        if editing == nil {
+            previousDraft = ComposerDraft(text: text, mentions: mentions, replying: replying, cursor: cursor)
+        }
+        editing = message
+        replying = nil; mentions = []; suggestions = []; showingStickers = false
+        text = message.edit_kind == "caption" && message.media?.has_text != true ? "" : message.text
+        cursor = text.utf16.count; requestedCaret = cursor
+        composerFocused = true
+    }
+    func finishEditing() {
+        guard !actionBusy else { return }
+        editing = nil
+        if let saved = previousDraft {
+            text = saved.text; mentions = saved.mentions; replying = saved.replying
+            cursor = saved.cursor; requestedCaret = saved.cursor
+        } else {
+            text = ""; mentions = []; replying = nil; cursor = 0; requestedCaret = nil
+        }
+        previousDraft = nil
+        composerFocused = !text.isEmpty
+    }
+    func saveEdit() {
+        guard let item = editing, canSend, !actionBusy else { return }
+        let edited = text
+        guard store.messages.contains(where: { $0.id == item.id && $0.chat_id == chat.id && $0.text == item.text }) else {
+            operationNotice = "原消息已改变，请刷新会话后重试。"; return
+        }
+        actionBusy = true
+        Task { @MainActor in
+            do {
+                let response = try await store.messageAction("edit", chatID: chat.id, messageID: item.id, options: ["text": edited])
+                await store.refreshCurrentChat()
+                actionBusy = false
+                if editing?.id == item.id && text == edited { finishEditing() }
+                if response.pending == true { operationNotice = "修改已提交，正在等待 Telegram 确认。" }
+            } catch {
+                actionBusy = false
+                showError(error)
+            }
+        }
+    }
+    func requestDelete(_ items: [Message]) {
+        guard canCompose, !items.isEmpty, !chat.isChannel,
+              items.allSatisfy({ $0.outgoing && $0.status == "sent" }) else { return }
+        if editing != nil { finishEditing() }
+        pauseReading()
+        deleting = items; deletePrompt = true
+    }
+    func performDelete(revoke: Bool) {
+        let items = deleting
+        guard canCompose, !items.isEmpty else { return }
+        deleting = []; actionBusy = true
+        Task { @MainActor in
+            var completed = 0
+            var pending = false
+            do {
+                for item in items {
+                    guard store.messages.contains(where: { $0.id == item.id && $0.chat_id == chat.id && $0.text == item.text && $0.status == "sent" }) else {
+                        throw APIError(status: 409, message: "原消息已改变，请刷新会话后重试。")
+                    }
+                    let result = try await store.messageAction("delete", chatID: chat.id, messageID: item.id,
+                                                               options: ["revoke": revoke])
+                    pending = pending || result.pending == true
+                    completed += 1
+                }
+                endSelection()
+                if pending { operationNotice = "已提交 \(completed) 条，正在等待 Telegram 确认。" }
+            } catch {
+                if completed > 0 { endSelection() }
+                showError(APIError(status: 409, message: "已确认 \(completed) / \(items.count) 条。\(error.localizedDescription) 请核对结果后再操作。"))
+            }
+            await store.refreshCurrentChat()
+            actionBusy = false
+        }
+    }
     @ViewBuilder func operationMenu(_ message: Message) -> some View {
         if message.status == "sent" {
             Button { showReactions(message) } label: { Label("表情回应", systemImage: "face.smiling") }
             Button { presentPlan(.forward, [message]) } label: { Label("转发", systemImage: "arrowshape.turn.up.right") }
             Button { presentPlan(.save, [message]) } label: { Label("收藏", systemImage: "bookmark") }
             if message.outgoing && message.edit_kind != nil && !chat.isChannel {
-                Button { presentPlan(.edit, [message]) } label: { Label("编辑", systemImage: "pencil") }
+                Button { startEditing(message) } label: { Label("编辑", systemImage: "pencil") }
             }
             Button {
                 composerFocused = false; showingStickers = false; selectedIDs = [message.id]; selecting = true
             } label: { Label("多选", systemImage: "checkmark.circle") }
             if message.outgoing && !chat.isChannel {
-                Button(role: .destructive) { presentPlan(.delete, [message]) } label: { Label("删除或撤回", systemImage: "trash") }
+                Button(role: .destructive) { requestDelete([message]) } label: { Label("删除或撤回", systemImage: "trash") }
             }
         }
     }
@@ -3446,6 +3637,7 @@ private extension ChatScreen {
                 Button("知道了", role: .cancel) {}
             } message: { Text(operationNotice ?? "") }
             .onChange(of: reacting?.id) { if $0 == nil { resumeReading() } }
+            .onChange(of: deletePrompt) { if !$0 { resumeReading() } }
     }
 }
 
@@ -3457,20 +3649,15 @@ private struct ActionSheetContent: View {
     let done: (String?) -> Void
     @State private var query = ""
     @State private var destination: Chat?
-    @State private var draft = ""
     @State private var saved: [String] = []
     @State private var completed = 0
     @State private var notice: String?
     @State private var processing = false
     @State private var attempted = false
-    @State private var confirmDelete = false
     @State private var pending = false
-    private var first: Message? { plan.messages.first }
     private var title: String {
         switch plan.operation {
-        case .edit: return first?.edit_kind == "caption" ? "编辑说明" : "编辑消息"
         case .save: return "收藏消息"
-        case .delete: return "删除或撤回"
         case .forward: return "转发消息"
         case .bookmarks: return "本会话收藏"
         }
@@ -3501,15 +3688,8 @@ private struct ActionSheetContent: View {
                     dismiss()
                 }.disabled(processing)
             }}
-            .confirmationDialog("确认为所有人撤回所选消息？此操作无法撤销。", isPresented: $confirmDelete, titleVisibility: .visible) {
-                Button("为所有人撤回", role: .destructive) { submit("delete", ["revoke": true]) }
-                Button("取消", role: .cancel) {}
-            }
         }.interactiveDismissDisabled(processing || attempted)
             .task {
-                if plan.operation == .edit, let m = first {
-                    draft = m.edit_kind == "caption" && m.media?.has_text != true ? "" : m.text
-                }
                 if plan.operation == .bookmarks { await reload() }
             }
     }
@@ -3534,19 +3714,6 @@ private struct ActionSheetContent: View {
                     if possible.isEmpty { Text("没有可转发的会话").foregroundColor(.secondary) }
                 } header: { Text("选择接收会话") }
             }
-        case .edit:
-            let limit = first?.edit_kind == "caption" ? 1024 : 4096
-            Section {
-                TextEditor(text: $draft).frame(minHeight: 130)
-                Text("\(draft.utf16.count) / \(limit)").font(.caption).foregroundColor(.secondary)
-                Button("保存修改") { submit("edit", ["text": draft]) }
-                    .disabled(draft.utf16.count > limit || (limit == 4096 && draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
-            } footer: { Text("以纯文本保存，原来的文字格式和内嵌链接可能会移除。") }
-        case .delete:
-            Section {
-                Button("仅为自己删除", role: .destructive) { submit("delete", ["revoke": false]) }
-                Button("为所有人撤回", role: .destructive) { confirmDelete = true }
-            } footer: { Text("只处理选中的已发消息。Telegram 权限不足时会停止操作。") }
         case .save:
             Section {
                 Button(store.auth?.licenseKind == .timed ? "加入本会话收藏" : "保存到 Telegram 收藏夹") { submit("save", [:]) }
@@ -3702,8 +3869,14 @@ private struct MessageMediaView: View {
                 VStack(alignment: .leading, spacing: 8) {
                     if media.kind == "link", media.has_text == true { RichMessageText(message: message) }
                     if media.kind == "photo" { photo(media) } else { card(media) }
-                    if media.kind != "link", media.has_text == true { RichMessageText(message: message) }
-                }.frame(maxWidth: 288, alignment: .leading)
+                    if media.kind != "link", media.has_text == true {
+                        RichMessageText(message: message)
+                            .frame(width: media.kind == "photo" ? thumbnail.map(imageDisplaySize)?.width ?? 180 : nil,
+                                   alignment: .leading)
+                    }
+                }
+                .frame(maxWidth: media.kind == "photo" ? nil : 288,
+                       alignment: .leading)
             }
         }
         .task(id: message.mediaKey) {
@@ -3731,22 +3904,39 @@ private struct MessageMediaView: View {
     @ViewBuilder private func photo(_ media: MessageMedia) -> some View {
         if media.file != nil || thumbnail != nil {
             Button { open() } label: {
-                ZStack {
+                Group {
                     if let thumbnail = thumbnail {
-                        Image(uiImage: thumbnail).resizable().scaledToFit().frame(maxHeight: 310)
+                        let size = imageDisplaySize(thumbnail)
+                        Image(uiImage: thumbnail).resizable().scaledToFit()
+                            .frame(width: size.width, height: size.height)
                     } else {
                         VStack(spacing: 8) {
                             if placeholder { ProgressView() }
                             else { Label(media.spoiler == true ? "点按显示图片" : "打开图片", systemImage: "photo") }
                             if !MediaDisplay.summary(media).isEmpty { Text(MediaDisplay.summary(media)).font(.caption) }
-                        }.foregroundColor(ChatTheme.accent).frame(maxWidth: .infinity, minHeight: 120)
+                        }.foregroundColor(ChatTheme.accent)
+                            .frame(width: 180, height: 120)
                             .background(Color.primary.opacity(0.055))
                     }
-                }.clipShape(RoundedRectangle(cornerRadius: 12)).contentShape(Rectangle())
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .stroke(Color.primary.opacity(0.045), lineWidth: 0.5))
+                .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             }.buttonStyle(.plain).accessibilityLabel("查看图片")
         } else {
             Label(MediaDisplay.status(media), systemImage: "photo").font(.subheadline).foregroundColor(.secondary)
         }
+    }
+
+    private func imageDisplaySize(_ image: UIImage) -> CGSize {
+        let width = max(1, image.size.width)
+        let height = max(1, image.size.height)
+        // Leave room for the row padding, sender avatar and the opposite-side inset.
+        let avatarInset: CGFloat = message.outgoing || message.sender == nil ? 0 : 39
+        let availableWidth = max(120, UIScreen.main.bounds.width - 24 - 48 - avatarInset - 16)
+        let scale = min(min(260, availableWidth) / width, 310 / height)
+        return CGSize(width: floor(width * scale), height: floor(height * scale))
     }
 
     private func card(_ media: MessageMedia) -> some View {

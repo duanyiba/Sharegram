@@ -20,13 +20,17 @@ prefix, views = original.split('struct RootScreen: View {', 1)
 assert '@main @MainActor struct BridgeChatApp' in prefix
 marker = '@State private var tab: MainTab = .chats'
 assert views.count(marker) == 1
+assert views.count('.onAppear { viewIsActive = true }') == 1
+assert views.count('let result = try await store.loadStickers(animated: choice == 2)') == 1
+assert views.count('@State private var choice = 0') == 1
 views = views.replace(marker, '@State private var tab: MainTab = ProcessInfo.processInfo.environment["BRIDGECHAT_FIXTURE_SCREEN", default: ""].contains("settings") ? .settings : ProcessInfo.processInfo.environment["BRIDGECHAT_FIXTURE_SCREEN", default: ""].contains("contacts") ? .contacts : .chats')
 # Override only the fixture target. The shipping app has no fixture hooks.
-views = views.replace('@State private var showingStickers = false', '@State private var showingStickers = ProcessInfo.processInfo.environment["BRIDGECHAT_FIXTURE_SCREEN"] == "chat-stickers"')
-views = views.replace('let result = try await store.loadStickers(animated: animated)', 'let result = try FixtureApp.samples()')
+views = views.replace('@State private var showingStickers = false', '@State private var showingStickers = ["chat-stickers", "chat-emoji"].contains(ProcessInfo.processInfo.environment["BRIDGECHAT_FIXTURE_SCREEN"] ?? "")')
+views = views.replace('@State private var choice = 0', '@State private var choice = ProcessInfo.processInfo.environment["BRIDGECHAT_FIXTURE_SCREEN"] == "chat-stickers" ? 1 : 0')
+views = views.replace('let result = try await store.loadStickers(animated: choice == 2)', 'let result = try FixtureApp.samples()')
 views = views.replace('let result = try await store.profile(source)', 'let result = try FixtureApp.person()')
 views = views.replace('let data = try? await store.avatar(source)', 'let data = FixtureApp.photo(source)')
-views = views.replace('return try await store.loadMedia(message, variant: variant)', 'return FixtureApp.picture("🌅")')
+views = views.replace('return try await store.loadMedia(message, variant: variant)', 'return FixtureApp.previewPhoto()')
 views = views.replace('try await store.community(chat.id)', 'try FixtureApp.group()')
 views = views.replace('try? await store.community(chat.id)', 'try? FixtureApp.group()')
 views = views.replace('try await store.groupMembers(chat.id, query: query)', 'try FixtureApp.members()')
@@ -37,6 +41,12 @@ views = views.replace('@State private var activationFailure: String?', '@State p
 views = views.replace('@State private var selection: ComposerSelection?', '@State private var selection: ComposerSelection? = ProcessInfo.processInfo.environment["BRIDGECHAT_FIXTURE_SCREEN"] == "chat-compose" ? (try? ComposerReader.photo(UIImage(data: FixtureApp.picture("🌅"))!)) : nil')
 views = views.replace('@State private var selecting = false', '@State private var selecting = ProcessInfo.processInfo.environment["BRIDGECHAT_FIXTURE_SCREEN"] == "chat-multi"')
 views = views.replace('@State private var selectedIDs = Set<String>()', '@State private var selectedIDs = ProcessInfo.processInfo.environment["BRIDGECHAT_FIXTURE_SCREEN"] == "chat-multi" ? Set(["2","4"]) : Set<String>()')
+views = views.replace('.onAppear { viewIsActive = true }', '''.onAppear {
+            viewIsActive = true
+            let screen = ProcessInfo.processInfo.environment["BRIDGECHAT_FIXTURE_SCREEN"] ?? ""
+            if screen == "chat-edit" { DispatchQueue.main.async { startEditing(store.messages[1]) } }
+            if screen == "chat-delete-confirm" { DispatchQueue.main.async { requestDelete([store.messages[1]]) } }
+        }''')
 host = r'''import SwiftUI
 import UIKit
 @main @MainActor struct FixtureApp: App {
@@ -44,6 +54,17 @@ import UIKit
     static func picture(_ text: String) -> Data {
         UIGraphicsImageRenderer(size: CGSize(width: 96, height: 96)).pngData { _ in
             (text as NSString).draw(at: CGPoint(x: 5, y: 2), withAttributes: [.font: UIFont.systemFont(ofSize: 76)])
+        }
+    }
+    static func previewPhoto() -> Data {
+        let screen = ProcessInfo.processInfo.environment["BRIDGECHAT_FIXTURE_SCREEN"] ?? ""
+        let size = screen == "chat-photo-portrait" ? CGSize(width: 80, height: 180) :
+            screen == "chat-photo-landscape" ? CGSize(width: 180, height: 80) : CGSize(width: 96, height: 96)
+        return UIGraphicsImageRenderer(size: size).pngData { context in
+            context.cgContext.setFillColor(UIColor.systemOrange.cgColor)
+            context.cgContext.fill(CGRect(origin: .zero, size: size))
+            ("🌅" as NSString).draw(at: CGPoint(x: 3, y: 2),
+                                    withAttributes: [.font: UIFont.systemFont(ofSize: min(size.width, size.height) * 0.8)])
         }
     }
     static func photo(_ source: ProfileSource) -> Data? {
@@ -107,6 +128,11 @@ import UIKit
                 Message(id:"3",chat_id:"10",text:"卡密绑定放在设置里，绑定后能直接看到到期时间。",outgoing:false,date:now-400,status:nil),
                 Message(id:"4",chat_id:"10",text:"好的，我再试试多行输入和历史消息。",outgoing:true,date:now-300,status:"sent",is_read:false)
             ]
+        }
+        if screen == "chat-edit" { fixture.messages[1].edit_kind = "text" }
+        if screen == "chat-photo-portrait" || screen == "chat-photo-landscape" {
+            fixture.messages = [Message(id:"3",chat_id:"10",text:"",outgoing:false,date:now-420,status:"sent",
+                                        media:MessageMedia(kind:"photo",title:"图片",preview:"fixture",file:"fixture"))]
         }
         if ["chat-mentions","chat-cards","chat-channel","chat-gallery"].contains(screen) {
             fixture.chat = try! Self.group().chat
@@ -188,30 +214,7 @@ xcodebuild build -project "$build_root/FixtureProject/BridgeChat.xcodeproj" -sch
 
 # simctl launch can return before the first rendered SwiftUI frame. Ignore
 # the status bar and home indicator and require real high-contrast content.
-cat > "$build_root/FrameCheck.swift" <<'SWIFT'
-import Foundation
-import CoreGraphics
-import ImageIO
-let url = URL(fileURLWithPath: CommandLine.arguments[1])
-guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-      let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else { exit(1) }
-let width = 360, height = 720
-guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
-                              space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
-      let buffer = context.data?.assumingMemoryBound(to: UInt8.self) else { exit(1) }
-context.draw(image, in: CGRect(x: 0, y: 0, width: CGFloat(width), height: CGFloat(height)))
-var ink = 0, paper = 0, accent = 0
-for pixel in (width * 86)..<(width * 634) {
-    let i = pixel * 4
-    let low = min(buffer[i],buffer[i+1],buffer[i+2])
-    let high = max(buffer[i],buffer[i+1],buffer[i+2])
-    if high < 135 { ink += 1 }
-    if low > 175 { paper += 1 }
-    if high - low > 84 { accent += 1 }
-}
-guard ink >= 55, paper >= 55, accent >= 60 else { exit(1) }
-SWIFT
-xcrun swiftc "$build_root/FrameCheck.swift" -o "$build_root/frame-check"
+xcrun swiftc verify-frame.swift -o "$build_root/frame-check"
 device_type="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["standard"]["device_type"])' "$build_root/simulator-selection.json")"
 runtime="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["standard"]["runtime"])' "$build_root/simulator-selection.json")"
 device="$(xcrun simctl create "BridgeChat-fixture-$$" "$device_type" "$runtime")"
@@ -250,7 +253,7 @@ capture_fixture() {
 }
 prepare_preview
 recoveries=0
-for screen in chat-compose chat-voice chat-multi chat-forward chat-gallery chat-mentions chat-cards community chat-channel profile contacts-light chats-light chats-dark chats-unbound settings-unbound settings-bound chat-light chat-dark contacts-dark contacts-unbound chats-timed contacts-timed settings-timed settings-reserved search-light search-dark search-empty search-context chat-stickers settings-unbound-failed; do
+for screen in chat-compose chat-voice chat-multi chat-forward chat-gallery chat-mentions chat-cards chat-photo-portrait chat-photo-landscape chat-edit chat-delete-confirm community chat-channel profile contacts-light chats-light chats-dark chats-unbound settings-unbound settings-bound chat-light chat-dark contacts-dark contacts-unbound chats-timed contacts-timed settings-timed settings-reserved search-light search-dark search-empty search-context chat-stickers chat-emoji settings-unbound-failed; do
   appearance=light
   [[ "$screen" != *dark ]] || appearance=dark
   until capture_fixture "$screen" "$appearance"; do
@@ -269,7 +272,7 @@ source, build, artifacts = map(Path, sys.argv[1:])
 digest = hashlib.sha256((source/'BridgeChat/BridgeChatApp.swift').read_text('utf-8').encode()).hexdigest()
 assert digest == (build/'fixture-production-ui.sha256').read_text('ascii')
 files = sorted(artifacts.glob('ios-fixture-*.png'))
-assert len(files) == 30 and all(p.stat().st_size > 10000 for p in files)
+assert len(files) == 35 and all(p.stat().st_size > 10000 for p in files)
 report = {'ok':True, 'production_source_unchanged':True, 'production_ui_sha256':digest,
           'screenshot_display':1,
           'scope':'Separate simulator-only fixture host. Real UI views, synthetic visual data. Not real account authorization; fixture host is excluded from the delivered IPA.',

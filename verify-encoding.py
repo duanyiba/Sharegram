@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import json
+import struct
 from pathlib import Path
 
 parser = argparse.ArgumentParser()
@@ -29,4 +30,15 @@ ui = (root / 'BridgeChat/BridgeChatApp.swift').read_text(encoding='utf-8')
 for expected in ('欢迎回来', '登录', '用户名', '聊天', '设置', '绑定卡密', '输入卡密'):
     if expected not in ui:
         raise SystemExit('Missing expected Chinese UI text: ' + ascii(expected))
-print(json.dumps({'ok': True, 'manifest_files_verified': verified, 'chinese_ui_text_verified': True}))
+emoji = json.loads((root / 'emoji-assets-sha256.json').read_text(encoding='utf-8'))
+if emoji.get('version') != 'v17.0.3' or len(emoji.get('assets', {})) != 24:
+    raise SystemExit('Bundled emoji manifest is incomplete.')
+for code, expected in emoji['assets'].items():
+    if not code.isascii() or not all(c in '0123456789abcdef' for c in code):
+        raise SystemExit('Invalid bundled emoji name.')
+    png = (root / 'BridgeChat/Assets.xcassets' / f'emoji-{code}.imageset' / f'{code}.png').read_bytes()
+    if (png[:8] != b'\x89PNG\r\n\x1a\n' or struct.unpack('>II', png[16:24]) != (72, 72)
+            or hashlib.sha256(png).hexdigest() != expected or f'code: "{code}"' not in ui):
+        raise SystemExit('Bundled emoji mismatch: ' + code)
+print(json.dumps({'ok': True, 'manifest_files_verified': verified,
+                  'chinese_ui_text_verified': True, 'bundled_emoji_verified': len(emoji['assets'])}))
