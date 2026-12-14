@@ -71,11 +71,24 @@ jobs:
           ARTIFACT_DIR: ${{ steps.build.outputs.artifact_dir }}
           BUILD_ROOT: ${{ steps.build.outputs.build_root }}
         run: |
-          if [[ -f ios/capture-preview.sh ]]; then
-            bash ios/capture-preview.sh "$ARTIFACT_DIR" "$BUILD_ROOT"
-          else
-            bash capture-preview.sh "$ARTIFACT_DIR" "$BUILD_ROOT"
-          fi
+          python3 - <<'PY'
+          import os, signal, subprocess
+          from pathlib import Path
+          script = 'ios/capture-preview.sh' if Path('ios/capture-preview.sh').is_file() else 'capture-preview.sh'
+          command = ['bash', script, os.environ['ARTIFACT_DIR'], os.environ['BUILD_ROOT']]
+          process = subprocess.Popen(command, start_new_session=True)
+          try:
+              result = process.wait(timeout=720)
+          except subprocess.TimeoutExpired:
+              os.killpg(process.pid, signal.SIGTERM)
+              try:
+                  process.wait(timeout=8)
+              except subprocess.TimeoutExpired:
+                  os.killpg(process.pid, signal.SIGKILL)
+                  process.wait()
+              raise SystemExit('Login screenshot check exceeded 12 minutes; continuing to authenticated layout captures.')
+          raise SystemExit(result)
+          PY
       - name: Capture isolated authenticated layout fixtures
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         shell: bash
