@@ -920,6 +920,7 @@ struct ChatScreen: View {
     @State private var flashID: String?
     @State private var requestedCaret: Int?
     @State private var cursor = 0
+    @State private var composerSelection: NSRange?
     @State private var mentions: [DraftMention] = []
     @State private var suggestions: [Contact] = []
     @State private var memberNotice: String?
@@ -961,7 +962,7 @@ struct ChatScreen: View {
                         if store.messages.isEmpty { messagePlaceholder.padding(.vertical, 72).frame(maxWidth: .infinity) }
                         ForEach(Array(store.messages.enumerated()), id: \.element.id) { index, message in
                             if startsDay(at: index) { dayLabel(message.date) }
-                            actionRow(message)
+                            actionRow(message, rowWidth: viewport.size.width - 24)
                                 .padding(.vertical, 2)
                                 .background(flashID == message.id ? ChatTheme.accent.opacity(0.18) : Color.clear, in: RoundedRectangle(cornerRadius: 17))
                                 .id(message.id)
@@ -1168,7 +1169,8 @@ struct ChatScreen: View {
                             .padding(.horizontal, 12).padding(.top, 10).allowsHitTesting(false)
                     }
                     ComposerTextView(text: $text, focused: $composerFocused, height: $composerHeight,
-                                     cursor: $cursor, requestedCaret: $requestedCaret, mentions: $mentions)
+                                     cursor: $cursor, selection: $composerSelection,
+                                     requestedCaret: $requestedCaret, mentions: $mentions)
                         .frame(height: composerHeight).disabled(actionBusy).accessibilityIdentifier("chat.composer")
                 }.frame(maxWidth: .infinity)
                 Button {
@@ -1239,7 +1241,7 @@ struct ChatScreen: View {
         Task {
             guard store.chat?.id == chat.id else { return }
             if await store.send(outgoing, replyTo: quote, mentions: references) {
-                if text == outgoing { text = ""; mentions = []; cursor = 0; requestedCaret = nil }
+                if text == outgoing { text = ""; mentions = []; cursor = 0; composerSelection = nil; requestedCaret = nil }
                 if replying?.id == quote { replying = nil }
             }
         }
@@ -1262,7 +1264,7 @@ struct ChatScreen: View {
         }
     }
     private func clearDraft() {
-        replying = nil; mentions = []; cursor = 0; requestedCaret = nil; suggestions = []
+        replying = nil; mentions = []; cursor = 0; composerSelection = nil; requestedCaret = nil; suggestions = []
         editing = nil; previousDraft = nil; deleting = []; deletePrompt = false
         memberProfile = nil; groupProfile = false; quoteID = nil
         text = ""; composerFocused = false; showingStickers = false; visibleIncoming = []
@@ -1273,6 +1275,7 @@ private struct MessageBubble: View {
     let message: Message
     var showOriginal: ((String) -> Void)? = nil
     var showMember: ((Contact) -> Void)? = nil
+    var availableWidth: CGFloat? = nil
     @ViewBuilder private var authorAndQuote: some View {
         if message.forwarded == true {
             Label("转发的消息", systemImage: "arrowshape.turn.up.right.fill").font(.caption).foregroundColor(ChatTheme.accent)
@@ -1323,14 +1326,14 @@ private struct MessageBubble: View {
             } else if message.media?.kind == "photo" {
                 VStack(alignment: message.outgoing ? .trailing : .leading, spacing: 4) {
                     authorAndQuote
-                    MessageMediaView(message: message)
+                    MessageMediaView(message: message, availableWidth: availableWidth)
                     metadata.padding(.horizontal, 9).padding(.vertical, 4)
                         .background(ChatTheme.surface.opacity(0.9), in: Capsule())
                 }
             } else {
                 VStack(alignment: .trailing, spacing: 5) {
                     authorAndQuote
-                    if message.media != nil { MessageMediaView(message: message) }
+                    if message.media != nil { MessageMediaView(message: message, availableWidth: availableWidth) }
                     else { RichMessageText(message: message).frame(maxWidth: message.sender != nil || message.reply != nil ? .infinity : nil, alignment: .leading) }
                     metadata
                 }
@@ -1584,6 +1587,7 @@ private struct ComposerTextView: UIViewRepresentable {
     @Binding var focused: Bool
     @Binding var height: CGFloat
     @Binding var cursor: Int
+    @Binding var selection: NSRange?
     @Binding var requestedCaret: Int?
     @Binding var mentions: [DraftMention]
     func makeCoordinator() -> Coordinator { Coordinator(self) }
@@ -1623,13 +1627,31 @@ private struct ComposerTextView: UIViewRepresentable {
             return true
         }
         func textViewDidChangeSelection(_ view: UITextView) {
-            guard view.isFirstResponder, view.markedTextRange == nil, view.selectedRange.location != NSNotFound else { return }
-            let location = view.selectedRange.length == 0 ? view.selectedRange.location : -1
-            if parent.cursor != location { DispatchQueue.main.async { [weak self] in self?.parent.cursor = location } }
+            guard view.isFirstResponder else { return }
+            let selected = view.selectedRange
+            let length = view.text.utf16.count
+            let valid = view.markedTextRange == nil && selected.location != NSNotFound &&
+                selected.location <= length && selected.length <= length - selected.location
+            let next: NSRange? = valid ? selected : nil
+            let location = valid && selected.length == 0 ? selected.location : -1
+            if parent.cursor != location || parent.selection != next {
+                let observedText = view.text ?? ""
+                DispatchQueue.main.async { [weak self] in
+                    guard let self = self, self.parent.text == observedText,
+                          view.selectedRange == selected else { return }
+                    self.parent.cursor = location
+                    self.parent.selection = next
+                }
+            }
         }
         func textViewDidChange(_ view: UITextView) {
             parent.text = view.text
-            parent.cursor = view.markedTextRange == nil ? view.selectedRange.location : -1
+            let selected = view.selectedRange
+            let length = view.text.utf16.count
+            let valid = view.markedTextRange == nil && selected.location != NSNotFound &&
+                selected.location <= length && selected.length <= length - selected.location
+            parent.selection = valid ? selected : nil
+            parent.cursor = valid && selected.length == 0 ? selected.location : -1
             parent.mentions = parent.mentions.filter { $0.matches(view.text) }
             resize(view)
         }
@@ -2014,12 +2036,12 @@ private extension ChatScreen {
         showingStickers = false
         composerFocused = true
     }
-    func timelineRow(_ message: Message) -> some View {
+    func timelineRow(_ message: Message, rowWidth: CGFloat) -> some View {
         MessageBubble(message: message, showOriginal: { jump($0) }, showMember: { user in
             guard chat.isGroup, (Int64(user.id) ?? 0) > 0 else { return }
             store.replaceVisible([]); composerFocused = false; showingStickers = false
             memberProfile = user
-        })
+        }, availableWidth: rowWidth)
         .simultaneousGesture(TapGesture(count: 2).onEnded { react(message, "👍") })
         .contextMenu {
             operationMenu(message)
@@ -2121,18 +2143,33 @@ private extension ChatScreen {
         var next = mentions.compactMap { $0.edited(range: range, replacement: replacement) }
         next.append(DraftMention(offset: range.location + gap.utf16.count, token: token, userID: person.id))
         mentions = next.sorted { $0.offset < $1.offset }
-        text = updated; cursor = range.location + replacement.utf16.count; requestedCaret = cursor
+        text = updated; cursor = range.location + replacement.utf16.count
+        composerSelection = NSRange(location: cursor, length: 0); requestedCaret = cursor
         suggestions = []; memberNotice = nil; showingStickers = false; composerFocused = true
     }
     func insertEmoji(_ symbol: String) {
-        guard canCompose, text.utf16.count + symbol.utf16.count <= 4096 else { return }
-        let range = NSRange(location: min(max(cursor, 0), text.utf16.count), length: 0)
+        guard canCompose, !symbol.isEmpty else { return }
+        let length = text.utf16.count
+        let range: NSRange
+        if let selected = composerSelection,
+           selected.location != NSNotFound, selected.location <= length,
+           selected.length <= length - selected.location,
+           Range(selected, in: text) != nil {
+            range = selected
+        } else if cursor >= 0, cursor <= length,
+                  Range(NSRange(location: cursor, length: 0), in: text) != nil {
+            range = NSRange(location: cursor, length: 0)
+        } else {
+            range = NSRange(location: length, length: 0)
+        }
+        guard length - range.length + symbol.utf16.count <= composerLimit else { return }
         guard let target = Range(range, in: text) else { return }
         var updated = text
         updated.replaceSubrange(target, with: symbol)
         mentions = mentions.compactMap { $0.edited(range: range, replacement: symbol) }
         text = updated
         cursor = range.location + symbol.utf16.count
+        composerSelection = NSRange(location: cursor, length: 0)
         requestedCaret = cursor
         showingStickers = false
         composerFocused = true
@@ -3460,13 +3497,13 @@ private extension ChatScreen {
                 .accessibilityLabel("删除我发送的消息")
         }.padding(5).modifier(GlassSurface(radius: 26)).padding(10)
     }
-    @ViewBuilder func actionRow(_ message: Message) -> some View {
+    @ViewBuilder func actionRow(_ message: Message, rowWidth: CGFloat) -> some View {
         if selecting {
             let checked = selectedIDs.contains(message.id)
             HStack(spacing: 6) {
                 Image(systemName: checked ? "checkmark.circle.fill" : "circle")
                     .font(.title2).foregroundColor(checked ? ChatTheme.accent : .secondary)
-                MessageBubble(message: message).allowsHitTesting(false)
+                MessageBubble(message: message, availableWidth: rowWidth - 30).allowsHitTesting(false)
             }
             .padding(.vertical, 3).background(checked ? ChatTheme.accent.opacity(0.12) : .clear, in: RoundedRectangle(cornerRadius: 14))
             .contentShape(Rectangle()).onTapGesture { toggle(message) }
@@ -3474,7 +3511,7 @@ private extension ChatScreen {
             .accessibilityValue(checked ? "已选" : "未选")
         } else {
             VStack(alignment: message.outgoing ? .trailing : .leading, spacing: 3) {
-                timelineRow(message)
+                timelineRow(message, rowWidth: rowWidth)
                 if let rows = message.reactions, !rows.isEmpty {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 5) {
@@ -3521,7 +3558,8 @@ private extension ChatScreen {
         editing = message
         replying = nil; mentions = []; suggestions = []; showingStickers = false
         text = message.edit_kind == "caption" && message.media?.has_text != true ? "" : message.text
-        cursor = text.utf16.count; requestedCaret = cursor
+        cursor = text.utf16.count; composerSelection = NSRange(location: cursor, length: 0)
+        requestedCaret = cursor
         composerFocused = true
     }
     func finishEditing() {
@@ -3529,9 +3567,10 @@ private extension ChatScreen {
         editing = nil
         if let saved = previousDraft {
             text = saved.text; mentions = saved.mentions; replying = saved.replying
-            cursor = saved.cursor; requestedCaret = saved.cursor
+            cursor = (0...text.utf16.count).contains(saved.cursor) ? saved.cursor : text.utf16.count
+            composerSelection = NSRange(location: cursor, length: 0); requestedCaret = cursor
         } else {
-            text = ""; mentions = []; replying = nil; cursor = 0; requestedCaret = nil
+            text = ""; mentions = []; replying = nil; cursor = 0; composerSelection = nil; requestedCaret = nil
         }
         previousDraft = nil
         composerFocused = !text.isEmpty
@@ -3859,6 +3898,7 @@ private struct MessageMediaView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.onOpenChatMedia) private var openInChat
     let message: Message
+    let availableWidth: CGFloat?
     @State private var thumbnail: UIImage?
     @State private var placeholder = true
     @State private var focused: Message?
@@ -3932,11 +3972,13 @@ private struct MessageMediaView: View {
     private func imageDisplaySize(_ image: UIImage) -> CGSize {
         let width = max(1, image.size.width)
         let height = max(1, image.size.height)
-        // Leave room for the row padding, sender avatar and the opposite-side inset.
-        let avatarInset: CGFloat = message.outgoing || message.sender == nil ? 0 : 39
-        let availableWidth = max(120, UIScreen.main.bounds.width - 24 - 48 - avatarInset - 16)
-        let scale = min(min(260, availableWidth) / width, 310 / height)
-        return CGSize(width: floor(width * scale), height: floor(height * scale))
+        // The chat supplies its viewport width so split-window layouts remain within the row.
+        // Other contexts use a conservative width until their own viewport is available.
+        let hasAvatar = !message.outgoing && (Int64(message.sender?.id ?? "") ?? 0) > 0
+        let reservedWidth: CGFloat = 48 + (hasAvatar ? 39 : 0) + 16
+        let imageWidth = max(1, min(260, (availableWidth ?? 260) - reservedWidth))
+        let scale = min(imageWidth / width, 310 / height)
+        return CGSize(width: max(1, floor(width * scale)), height: max(1, floor(height * scale)))
     }
 
     private func card(_ media: MessageMedia) -> some View {

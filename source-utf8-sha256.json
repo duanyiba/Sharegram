@@ -1,6 +1,5 @@
 {
   ".gitattributes": "49368efa7d9db2c8e751971bf72ffad853855d3479cecf15ad4b25f3ef7fa292",
-  ".github/workflows/ios-unsigned.yml": "f98dccaa50bb0910d7b78d41560ec802eda19afd65072db0471a376af6cc321f",
   ".gitignore": "770b7750230138017f7bb05e88a757c52e0bb60438749647e5732883489eb3d6",
   "BridgeChat.xcodeproj/project.pbxproj": "62d79709004396e82fe2e87d31a3d5f4456b037984ea7b4ae6b0438203c61a96",
   "BridgeChat.xcodeproj/xcshareddata/xcschemes/BridgeChat.xcscheme": "42d319e59da06723a7f2aadbe3dfeda0106d6ff96d316b449ab5983f7366f7da",
@@ -31,7 +30,7 @@
   "BridgeChat/Assets.xcassets/emoji-1f970.imageset/Contents.json": "9842d5fada1b66df8f4fe5c68e0c82faea8e2ed405f702114e07eb87aeec6de8",
   "BridgeChat/Assets.xcassets/emoji-1f97a.imageset/Contents.json": "39e9ed6fdd3231502f32cf5bb3e8ba7a68b46fa3a856692e23b3b502a7a95650",
   "BridgeChat/Assets.xcassets/emoji-2764.imageset/Contents.json": "b1c372b6a94bd6b5669199f3cfd0593835064c34cc46c8105a239c01d46d98c3",
-  "BridgeChat/BridgeChatApp.swift": "23ce1846e25e53d3d8b670a2565d943d848cf7930ea0ee38f06bb8ce00de32fb",
+  "BridgeChat/BridgeChatApp.swift": "099e36f1fa0b872c61119d9c295399953cd8c7f0c445b1e22476ec8e388acd0c",
   "BridgeChat/Info.plist": "005a04048486c00b2bf7e98c998a1565732b88496f6f18496c65baad78721fc9",
   "BridgeChat/SessionStore.swift": "cec5f1806b55e896653450b25a65c041838edff02afdc00a016cf6b220668a42",
   "BridgeChat/TokenVault.swift": "b46f86c9fcacf575b8d4bc661263d17a9df2ecf9e1ee11c5afa62b5b119c5900",
