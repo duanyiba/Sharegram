@@ -41,7 +41,7 @@
   "UPSTREAM_AUDIT.md": "ccbf46f3e486c6967b2c66d0247cf3e7d0808b5a7c012c0ce859d073c5b30a76",
   "build-unsigned.sh": "4b0c31c5f516ce34f72c7a152d9dfa0ea666363102d1e7a607317d1728f362c8",
   "capture-authenticated-preview.sh": "64d890d8f46955f2207a50b534151238808c38ba30d695a273dfc7c5b83872af",
-  "capture-preview.sh": "6f5c5a51b7d3f79b7a6f4b55c9bf852ae35f6d0540d243c2bb300ccd9f190426",
+  "capture-preview.sh": "b69d4bbc03e7dc240ff894b51aa270b01d216490dd4ce5e2793fe4593ab15dfe",
   "emoji-assets-sha256.json": "4abdb5f39aa6486678aad3aab2dc0035db55dacad697c83b80f80941f464cede",
   "macbuild.sh": "8c7b3ced17ba1b5069d583a12b22e1da0c5cbe23615b17589a96fd0c11376161",
   "tests/service-state/main.swift": "7a5c2e5fad9c218838656123c14d5e6c528f77e0c337d71b24809eacf4abea1e",

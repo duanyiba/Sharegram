@@ -71,8 +71,8 @@ if not runtimes:
     raise SystemExit(f'No available iOS {minimum}+ runtime; native glass screenshots are required.')
 # Use installed generic iOS runtimes, preferring a stable named iOS runtime.
 # No visionOS, watchOS or unavailable runtime can enter the candidate list.
-runtimes.sort(key=lambda r: (r.get('name', '').startswith('iOS '),
-                             tuple(map(int, r['version'].split('.')))), reverse=True)
+runtimes.sort(key=lambda r: (tuple(map(int, r['version'].split('.'))),
+                             -len(r['identifier'])), reverse=True)
 types = json.loads((root/'simulator-types.json').read_text())['devicetypes']
 phones = {d['name']: d for d in types if d['name'].startswith('iPhone')}
 created_path = root/'preview-created-devices.txt'
