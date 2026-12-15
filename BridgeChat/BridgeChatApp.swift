@@ -1032,12 +1032,16 @@ struct ChatScreen: View {
             // or sticker picker must never count as visible for read receipts.
             VStack(spacing: 0) {
                 timeline
-                    .alert("删除或撤回", isPresented: $deletePrompt) {
+                    .alert(deleting.allSatisfy({ $0.outgoing }) ? "删除或撤回" : "删除消息", isPresented: $deletePrompt) {
                         Button("仅为自己删除", role: .destructive) { performDelete(revoke: false) }
-                        Button("为所有人撤回", role: .destructive) { performDelete(revoke: true) }
+                        if deleting.allSatisfy({ $0.outgoing }) {
+                            Button("为所有人撤回", role: .destructive) { performDelete(revoke: true) }
+                        }
                         Button("取消", role: .cancel) { deleting = [] }
                     } message: {
-                        Text("将处理所选的 \(deleting.count) 条已发送消息。撤回会尝试从双方聊天中删除，操作无法撤销。")
+                        Text(deleting.allSatisfy({ $0.outgoing })
+                             ? "将处理所选的 \(deleting.count) 条已发送消息。撤回会尝试从双方聊天中删除，操作无法撤销。"
+                             : "将仅为自己删除所选的 \(deleting.count) 条本期私聊消息，操作无法撤销。")
                     }
                 if selecting { selectionBar } else if writable {
                     if let target = editing { editBanner(target) }
@@ -1761,7 +1765,7 @@ struct AccountScreen: View {
                 } header: { Text("服务状态") }
             }
             Section {
-                settingsValue("当前版本", symbol: "app.badge", value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.8.0")
+                settingsValue("当前版本", symbol: "app.badge", value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.9.0")
                 Button {
                     checkingUpdate = true
                     Task { await store.checkUpdate(); checkingUpdate = false }
@@ -3481,6 +3485,11 @@ private extension ChatScreen {
         else { operationNotice = "每次最多选择 10 条消息。" }
     }
     func endSelection() { selecting = false; selectedIDs.removeAll() }
+    func canDelete(_ message: Message) -> Bool {
+        guard canCompose, message.status == "sent", !chat.isChannel else { return false }
+        if message.outgoing { return true }
+        return store.auth?.licenseKind == .timed && !chat.isGroup
+    }
     var selectionBar: some View {
         let items = store.messages.filter { selectedIDs.contains($0.id) }
         return HStack(spacing: 0) {
@@ -3493,8 +3502,8 @@ private extension ChatScreen {
                 .disabled(items.isEmpty).accessibilityLabel("转发所选")
             Button(role: .destructive) { requestDelete(items) } label: {
                 Image(systemName: "trash").frame(width: 44, height: 44)
-            }.disabled(items.isEmpty || !items.allSatisfy({ $0.outgoing && $0.status == "sent" }) || chat.isChannel)
-                .accessibilityLabel("删除我发送的消息")
+            }.disabled(items.isEmpty || !items.allSatisfy({ canDelete($0) }))
+                .accessibilityLabel("删除所选消息")
         }.padding(5).modifier(GlassSurface(radius: 26)).padding(10)
     }
     @ViewBuilder func actionRow(_ message: Message, rowWidth: CGFloat) -> some View {
@@ -3596,15 +3605,15 @@ private extension ChatScreen {
         }
     }
     func requestDelete(_ items: [Message]) {
-        guard canCompose, !items.isEmpty, !chat.isChannel,
-              items.allSatisfy({ $0.outgoing && $0.status == "sent" }) else { return }
+        guard !items.isEmpty, items.allSatisfy({ canDelete($0) }) else { return }
         if editing != nil { finishEditing() }
         pauseReading()
         deleting = items; deletePrompt = true
     }
     func performDelete(revoke: Bool) {
         let items = deleting
-        guard canCompose, !items.isEmpty else { return }
+        guard !items.isEmpty, items.allSatisfy({ canDelete($0) }),
+              !revoke || items.allSatisfy({ $0.outgoing }) else { return }
         deleting = []; actionBusy = true
         Task { @MainActor in
             var completed = 0
@@ -3634,14 +3643,16 @@ private extension ChatScreen {
             Button { showReactions(message) } label: { Label("表情回应", systemImage: "face.smiling") }
             Button { presentPlan(.forward, [message]) } label: { Label("转发", systemImage: "arrowshape.turn.up.right") }
             Button { presentPlan(.save, [message]) } label: { Label("收藏", systemImage: "bookmark") }
-            if message.outgoing && message.edit_kind != nil && !chat.isChannel {
+            if canCompose && message.outgoing && message.edit_kind != nil && !chat.isChannel {
                 Button { startEditing(message) } label: { Label("编辑", systemImage: "pencil") }
             }
             Button {
                 composerFocused = false; showingStickers = false; selectedIDs = [message.id]; selecting = true
             } label: { Label("多选", systemImage: "checkmark.circle") }
-            if message.outgoing && !chat.isChannel {
-                Button(role: .destructive) { requestDelete([message]) } label: { Label("删除或撤回", systemImage: "trash") }
+            if canDelete(message) {
+                Button(role: .destructive) { requestDelete([message]) } label: {
+                    Label(message.outgoing ? "删除或撤回" : "仅为自己删除", systemImage: "trash")
+                }
             }
         }
     }
