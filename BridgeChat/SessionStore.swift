@@ -134,8 +134,8 @@ import CryptoKit
                         guard revision == self.authorizationRevision else { continue }
                         self.applyAuth(reply)
                         if self.phase == .ready {
+                            await self.refreshChats(clearError: false)
                             if self.chat != nil { try await self.refreshMessages() }
-                            else { await self.refreshChats(clearError: false) }
                         }
                     } catch { if !Task.isCancelled { self.present(error) } }
                 }
