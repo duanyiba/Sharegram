@@ -172,13 +172,20 @@ import CryptoKit
         } catch { if requestEpoch == epoch { present(error) } }
     }
 
-    @discardableResult func activate(_ key: String) async -> String? {
+    @discardableResult func activate(_ key: String, telegramUsername: String = "") async -> String? {
         guard foreground, !busy, auth?.canActivate == true else { return nil }
+        var handle = telegramUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+        if handle.hasPrefix("@") { handle.removeFirst() }
+        if !handle.isEmpty && handle.range(of: "^[A-Za-z][A-Za-z0-9_]{4,31}$", options: .regularExpression) == nil {
+            return "Telegram 公开用户名须为 5–32 位，以英文字母开头，只能包含英文字母、数字和下划线。"
+        }
         let operation = startBusy(); errorMessage = nil
         defer { finishBusy(operation) }
         let requestEpoch = epoch
         do {
-            let reply: AuthReply = try await authorized("v1/licenses/activate", method: "POST", body: ["key": key.trimmingCharacters(in: .whitespacesAndNewlines)])
+            let reply: AuthReply = try await authorized("v1/licenses/activate", method: "POST", body: [
+                "key": key.trimmingCharacters(in: .whitespacesAndNewlines), "telegram_username": handle
+            ])
             applyAuth(reply); errorMessage = nil
             if phase == .ready { await refreshChats() }
             return nil
@@ -434,9 +441,7 @@ import CryptoKit
                     lhs.element.isPinned == rhs.element.isPinned ? lhs.offset < rhs.offset : lhs.element.isPinned
                 }.map { $0.element }
             } else {
-                chats = chats.map { row in
-                    row.id == selected.id ? Chat(id: row.id, title: row.title, last_message: "", unread_count: 0, is_pinned: row.is_pinned) : row
-                }
+                chats.removeAll { $0.id == selected.id }
             }
             await refreshChats(clearError: false)
             return chatActionRequest == requestID && requestEpoch == epoch && foreground && auth?.contentIdentity == identity

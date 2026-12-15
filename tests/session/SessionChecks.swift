@@ -15,6 +15,8 @@ import Foundation
     static var state = "ready"
     static var mode = "telegram"
     static var account: String? = nil
+    static var telegramHandle: String? = nil
+    static var activationUsernames: [String] = []
     static var reservedAccount: String? = nil
     static var includePolicy = true
     static var licenseKind = "exclusive"
@@ -104,6 +106,7 @@ import Foundation
             value["content_policy"] = active ? contentPolicy as Any : NSNull()
             value["content_scope"] = active ? contentScope as Any : NSNull()
         }
+        if let handle = telegramHandle, account != nil { value["telegram_username"] = handle }
         return json(value)
     }
     func request<T: Decodable>(_ path: String, method: String = "GET", body: [String: Any]? = nil, token: String? = nil) async throws -> T {
@@ -115,10 +118,12 @@ import Foundation
         } else if path == "v1/users/login" || path == "v1/auth" {
             data = Self.authData
         } else if path == "v1/licenses/activate" {
+            Self.activationUsernames.append(body?["telegram_username"] as? String ?? "")
             if body?["key"] as? String == "no-free-account" {
                 throw APIError(status: 409, message: "unavailable", code: "NO_ACCOUNT_AVAILABLE")
             }
             Self.account = Self.reservedAccount ?? "test-account"; Self.state = "ready"
+            Self.telegramHandle = body?["telegram_username"] as? String
             data = Self.authData
         } else if path == "v1/uploads/chunk" {
             precondition(method == "POST" && body?["chat_id"] as? String == "10")
@@ -263,7 +268,13 @@ import Foundation
         check(failure?.contains("暂无可用的已授权账号") == true && store.errorMessage == nil && store.contactsErrorMessage == nil && store.auth?.canActivate == true, "activation failure returned to settings only")
         let blocked = try? await store.profile(.contact("7"))
         check(blocked == nil && !APIClient.paths.contains("v1/profile"), "profile is not requested before activation")
-        await store.activate("isolated-license")
+        let beforeInvalid = APIClient.activationUsernames.count
+        let invalidHandle = await store.activate("isolated-license", telegramUsername: "a")
+        check(invalidHandle != nil && APIClient.activationUsernames.count == beforeInvalid && store.auth?.canActivate == true,
+              "invalid Telegram handle is rejected before consuming a card")
+        await store.activate("isolated-license", telegramUsername: "@bridgegram_user")
+        check(APIClient.activationUsernames.last == "bridgegram_user" && store.auth?.telegram_username == "bridgegram_user",
+              "activation sets and displays the validated Telegram handle")
         check(store.auth?.expires_at != nil && store.auth?.user?.license_expires_at != nil, "binding exposes expiry and opens real service")
         await eventually("initial list") { store.chats.count == 1 && !store.loadingChats }
         check(store.phase == .ready && store.auth?.canChat == true, "real ready state loads conversations")

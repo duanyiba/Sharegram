@@ -11,3 +11,5 @@ included in [`THIRD_PARTY_LICENSES/TWEMOJI_CC-BY-4.0.txt`](THIRD_PARTY_LICENSES/
 The picker also links to the Twemoji project in the app. These images are
 used to choose Unicode emoji, which the app inserts into the chat composer.
 They are not submitted as Telegram sticker identifiers.
+If an image is unavailable from the app asset catalog at runtime, the picker
+shows the same Unicode emoji using the system font so the choice stays visible.

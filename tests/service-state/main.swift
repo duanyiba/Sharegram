@@ -40,6 +40,13 @@ timedPayload["license_kind"] = "timed"; timedPayload["content_policy"] = "explic
 let timed = try decode(timedPayload)
 check(timed.canChat && timed.licenseKind == .timed, "timed isolated policy permits ready content")
 check(timed.contentIdentity != ready.contentIdentity, "card kind and policy are part of content identity")
+var allIncomingTimed = timedPayload
+allIncomingTimed["content_policy"] = "since_activation_all_v1"
+allIncomingTimed["telegram_username"] = "bridgegram_user"
+let newTimed = try decode(allIncomingTimed)
+check(newTimed.canChat && newTimed.licenseKind == .timed, "new timed policy permits current-period incoming messages")
+check(newTimed.telegram_username == "bridgegram_user", "current Telegram handle decodes for settings")
+check(newTimed.contentIdentity != timed.contentIdentity, "new timed policy replaces old isolated content identity")
 var previousTimed = timedPayload; previousTimed["content_policy"] = "since_activation"
 check(try !decode(previousTimed).canChat, "previous broad timed policy fails closed")
 var renewableTimed = timedPayload; renewableTimed["expires_at"] = 2000; renewableTimed["server_time"] = 1000

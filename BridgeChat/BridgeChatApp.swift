@@ -247,14 +247,12 @@ struct ChatListScreen: View {
             }
         }
         .background(ChatTheme.surface.ignoresSafeArea()).navigationTitle("聊天").navigationBarTitleDisplayMode(.large)
-        .confirmationDialog("删除本期聊天记录？", isPresented: $confirmDeletion, titleVisibility: .visible) {
-            Button("删除可确认归属的消息", role: .destructive) {
+        .confirmationDialog("", isPresented: $confirmDeletion, titleVisibility: .hidden) {
+            Button("删除双方对话", role: .destructive) {
                 if let selected = pendingDeletion { changeChat(selected, pinned: nil) }
                 pendingDeletion = nil
             }
             Button("取消", role: .cancel) { pendingDeletion = nil }
-        } message: {
-            Text("仅删除本期能够确认归属自己的消息，旧记录和归属不明的消息会保留。服务器尽量双向删除，不允许时仅删除我方；此操作不可撤回，不会删除好友。")
         }
         .fullScreenCover(isPresented: $showGlobalSearch) {
             AppNavigation { GlobalSearchScreen().environmentObject(store) }
@@ -351,9 +349,12 @@ struct ChatListScreen: View {
     private var emptyDetail: String {
         if unreadOnly { return "当前会话没有未读消息。" }
         if store.errorMessage != nil { return "检查网络后重试，已有账号状态会保留。" }
-        return store.auth?.licenseKind == .timed
-            ? "先在好友中添加本期新好友，并主动发送首条消息。这里只显示你主动发起的本期私聊。"
-            : "此专属账号原有的 Telegram 会话会显示在这里，下拉可以刷新。"
+        if store.auth?.licenseKind == .timed {
+            return store.auth?.content_policy == "since_activation_all_v1"
+                ? "激活后新收到或发出的消息会显示在这里，下拉可以刷新。"
+                : "先在好友中添加本期新好友，并主动发送首条消息。这里只显示你主动发起的本期私聊。"
+        }
+        return "此专属账号原有的 Telegram 会话会显示在这里，下拉可以刷新。"
     }
     private func filter(_ title: String, active: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
@@ -1032,16 +1033,9 @@ struct ChatScreen: View {
             // or sticker picker must never count as visible for read receipts.
             VStack(spacing: 0) {
                 timeline
-                    .alert(deleting.allSatisfy({ $0.outgoing }) ? "删除或撤回" : "删除消息", isPresented: $deletePrompt) {
-                        Button("仅为自己删除", role: .destructive) { performDelete(revoke: false) }
-                        if deleting.allSatisfy({ $0.outgoing }) {
-                            Button("为所有人撤回", role: .destructive) { performDelete(revoke: true) }
-                        }
+                    .alert("", isPresented: $deletePrompt) {
+                        Button("为我和\(chat.title)删除", role: .destructive) { performDelete() }
                         Button("取消", role: .cancel) { deleting = [] }
-                    } message: {
-                        Text(deleting.allSatisfy({ $0.outgoing })
-                             ? "将处理所选的 \(deleting.count) 条已发送消息。撤回会尝试从双方聊天中删除，操作无法撤销。"
-                             : "将仅为自己删除所选的 \(deleting.count) 条本期私聊消息，操作无法撤销。")
                     }
                 if selecting { selectionBar } else if writable {
                     if let target = editing { editBanner(target) }
@@ -1154,7 +1148,10 @@ struct ChatScreen: View {
                 Image(systemName: store.errorMessage == nil ? "bubble.left" : "wifi.exclamationmark").font(.system(size: 34, weight: .light)).foregroundColor(ChatTheme.accent)
                 Text(store.errorMessage == nil ? "还没有消息" : "消息暂时无法加载").font(.headline)
                 if store.errorMessage == nil && store.auth?.licenseKind == .timed {
-                    Text("请主动发送首条消息开启本期私聊，不会导入此前旧内容。").font(.subheadline).foregroundColor(.secondary)
+                    Text(store.auth?.content_policy == "since_activation_all_v1"
+                         ? "激活后新收到或发出的消息会显示在这里。"
+                         : "请主动发送首条消息开启本期私聊，不会导入此前旧内容。")
+                        .font(.subheadline).foregroundColor(.secondary)
                         .multilineTextAlignment(.center)
                 }
                 if store.errorMessage != nil { Button("重新加载") { Task { await store.refreshCurrentChat() } }.frame(minHeight: 44) }
@@ -1434,8 +1431,13 @@ private struct StickerPalette: View {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 52, maximum: 72), spacing: 8)], spacing: 8) {
                         ForEach(BundledEmoji.items) { item in
                             Button { onEmoji(item.symbol) } label: {
-                                Image("emoji-\(item.code)")
-                                    .resizable().interpolation(.high).scaledToFit()
+                                Group {
+                                    if let artwork = UIImage(named: "emoji-\(item.code)") {
+                                        Image(uiImage: artwork).resizable().interpolation(.high).scaledToFit()
+                                    } else {
+                                        Text(item.symbol).font(.system(size: 39)).lineLimit(1).minimumScaleFactor(0.8)
+                                    }
+                                }
                                     .frame(width: 42, height: 42).frame(maxWidth: .infinity, minHeight: 54)
                                     .contentShape(Rectangle())
                             }
@@ -1505,8 +1507,20 @@ private struct StickerArtwork: View {
     var body: some View {
         Color.clear.aspectRatio(1, contentMode: .fit)
             .overlay {
-                if sending || loading {
-                    ProgressView().accessibilityLabel(sending ? "正在发送贴纸" : "正在加载贴纸")
+                if sending {
+                    ProgressView().accessibilityLabel("正在发送贴纸")
+                } else if loading {
+                    // The image request may wait behind other stickers. Show a
+                    // meaningful symbol immediately instead of an empty cell.
+                    if sticker.emoji.isEmpty {
+                        ProgressView().accessibilityLabel("正在加载贴纸")
+                    } else {
+                        Text(sticker.emoji)
+                            .font(.system(size: onSelect == nil ? 88 : 48))
+                            .lineLimit(1).minimumScaleFactor(0.5)
+                            .overlay(alignment: .bottomTrailing) { ProgressView().scaleEffect(0.55) }
+                            .accessibilityLabel("正在加载贴纸 \(sticker.emoji)")
+                    }
                 } else if let motion = motion {
                     if let onSelect = onSelect {
                         Button(action: onSelect) { AnimatedArtwork(animation: motion).allowsHitTesting(false).contentShape(Rectangle()) }
@@ -1532,7 +1546,7 @@ private struct StickerArtwork: View {
                     // Do not send an image whose preview is unavailable.
                     Button { attempt += 1 } label: {
                         VStack(spacing: 5) {
-                            if onSelect == nil && !sticker.emoji.isEmpty {
+                            if !sticker.emoji.isEmpty {
                                 Text(sticker.emoji).font(.largeTitle)
                             } else {
                                 Image(systemName: "arrow.clockwise").font(.title3)
@@ -1676,6 +1690,8 @@ private struct ComposerTextView: UIViewRepresentable {
 struct AccountScreen: View {
     @State private var activationFailure: String?
     @State private var activationAttempt = UUID()
+    @State private var confirmUsername = false
+    @State private var telegramUsernameInput = ""
     @EnvironmentObject private var store: SessionStore
     @Environment(\.openURL) private var openURL
     @Environment(\.scenePhase) private var scenePhase
@@ -1687,6 +1703,11 @@ struct AccountScreen: View {
     @State private var renewalKey = ""
     @FocusState private var keyFocused: Bool
     @FocusState private var renewalFocused: Bool
+    private var validTelegramUsername: Bool {
+        var value = telegramUsernameInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        if value.hasPrefix("@") { value.removeFirst() }
+        return value.range(of: "^[A-Za-z][A-Za-z0-9_]{4,31}$", options: .regularExpression) != nil
+    }
     private var expiry: Double? {
         guard store.auth?.user?.account_id != nil else { return nil }
         return store.auth?.expires_at ?? store.auth?.user?.license_expires_at
@@ -1703,6 +1724,10 @@ struct AccountScreen: View {
                             .accessibilityIdentifier("settings.username")
                     }
                     .padding(.vertical, 9)
+                }
+                if let handle = store.auth?.telegram_username, !handle.isEmpty {
+                    settingsValue("Telegram 用户名", symbol: "at", value: "@" + handle)
+                        .accessibilityIdentifier("settings.telegramUsername")
                 }
                 if let expiry = expiry {
                     settingsValue("有效期至", symbol: "clock", value: Date(timeIntervalSince1970: expiry).formatted(date: .abbreviated, time: .shortened))
@@ -1739,7 +1764,7 @@ struct AccountScreen: View {
                     Button("刷新有效期") { renewalKey = ""; renewalFocused = false; Task { await store.refreshStatus() } }
                         .disabled(store.busy || store.renewingLicense).frame(minHeight: 36)
                 } header: { Text("时长卡续期") }
-                  footer: { Text("仅限有效期内续期。到期将退出并清除本机数据；服务器尽量删除双方的本期私聊消息，不允许双向删除时仅删除我方，并从我方账号移除本期新增好友。") }
+                  footer: { Text("仅限有效期内续期。到期将退出并清除本机数据；服务器将清理此 Telegram 账号可见的聊天与联系人。清理未完成时账号保持停用。") }
             }
             if store.auth?.canActivate == true {
                 Section {
@@ -1755,7 +1780,7 @@ struct AccountScreen: View {
                         }.frame(maxWidth: .infinity, minHeight: 40)
                     }.disabled(key.isEmpty || store.busy).accessibilityIdentifier("settings.activate")
                 } header: { Text("绑定卡密") }
-                  footer: { Text("绑定成功后开始计时。时长卡到期会退出并清除本机数据。服务器尽量删除双方的本期私聊消息，无法双向删除时仅删除我方记录，并从我方账号移除本期新增好友。") }
+                  footer: { Text("绑定成功后开始计时。时长卡到期会退出并清除本机数据；服务器将清理此 Telegram 账号可见的聊天与联系人。") }
             } else if store.auth?.canChat != true {
                 Section {
                     Label(store.auth?.waitingTitle ?? "正在确认账号状态", systemImage: "hourglass").font(.headline)
@@ -1765,7 +1790,7 @@ struct AccountScreen: View {
                 } header: { Text("服务状态") }
             }
             Section {
-                settingsValue("当前版本", symbol: "app.badge", value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.9.0")
+                settingsValue("当前版本", symbol: "app.badge", value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.10.0")
                 Button {
                     checkingUpdate = true
                     Task { await store.checkUpdate(); checkingUpdate = false }
@@ -1799,6 +1824,29 @@ struct AccountScreen: View {
         .alert("激活失败", isPresented: Binding(get: { activationFailure != nil }, set: { if !$0 { activationFailure = nil } })) {
             Button("知道了", role: .cancel) { activationFailure = nil }
         } message: { Text(activationFailure ?? "") }
+        .sheet(isPresented: $confirmUsername) {
+            NavigationView {
+                Form {
+                    Section {
+                        TextField("例如 bridgegram_user", text: $telegramUsernameInput)
+                            .textInputAutocapitalization(.never).disableAutocorrection(true)
+                            .accessibilityIdentifier("settings.telegramUsernameInput")
+                    } footer: {
+                        Text("请输入当前 Telegram 账号要使用的 @username。系统会验证是否可用，设置成功后才激活卡密。")
+                    }
+                }
+                .navigationTitle("设置 Telegram 用户名")
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("取消") { telegramUsernameInput = ""; confirmUsername = false }
+                    }
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("验证并激活") { confirmUsername = false; submitActivation() }
+                            .disabled(!validTelegramUsername)
+                    }
+                }
+            }
+        }
         .alert("打开签名安装页面？", isPresented: $confirmInstall) {
             Button("取消", role: .cancel) { pendingInstallURL = nil }
             Button("继续") {
@@ -1817,12 +1865,23 @@ struct AccountScreen: View {
     }
     private func activate() {
         guard store.auth?.canActivate == true, !key.isEmpty, !store.busy else { return }
+        telegramUsernameInput = ""
+        confirmUsername = true
+    }
+    private func submitActivation() {
+        guard store.auth?.canActivate == true, !key.isEmpty, !store.busy else { return }
+        let submittedUsername = telegramUsernameInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        telegramUsernameInput = ""
+        guard !submittedUsername.isEmpty else {
+            activationFailure = "请输入 Telegram 公开用户名。"
+            return
+        }
         let submittedKey = key; key = ""; keyFocused = false
         let attempt = UUID()
         activationAttempt = attempt; activationFailure = nil
         Task {
             guard attempt == activationAttempt else { return }
-            let failure = await store.activate(submittedKey)
+            let failure = await store.activate(submittedKey, telegramUsername: submittedUsername)
             if attempt == activationAttempt && scenePhase == .active && store.auth?.canActivate == true {
                 activationFailure = failure
             }
@@ -1841,6 +1900,7 @@ struct AccountScreen: View {
     private func clearPrivateInput() {
         activationAttempt = UUID(); activationFailure = nil
         key = ""; keyFocused = false; renewalKey = ""; renewalFocused = false
+        telegramUsernameInput = ""; confirmUsername = false
         store.cancelLicenseRenewal()
         confirmInstall = false; pendingInstallURL = nil; confirmLogout = false
     }
@@ -3487,8 +3547,7 @@ private extension ChatScreen {
     func endSelection() { selecting = false; selectedIDs.removeAll() }
     func canDelete(_ message: Message) -> Bool {
         guard canCompose, message.status == "sent", !chat.isChannel else { return false }
-        if message.outgoing { return true }
-        return store.auth?.licenseKind == .timed && !chat.isGroup
+        return message.outgoing || isPrivateChat
     }
     var selectionBar: some View {
         let items = store.messages.filter { selectedIDs.contains($0.id) }
@@ -3610,10 +3669,9 @@ private extension ChatScreen {
         pauseReading()
         deleting = items; deletePrompt = true
     }
-    func performDelete(revoke: Bool) {
+    func performDelete() {
         let items = deleting
-        guard !items.isEmpty, items.allSatisfy({ canDelete($0) }),
-              !revoke || items.allSatisfy({ $0.outgoing }) else { return }
+        guard !items.isEmpty, items.allSatisfy({ canDelete($0) }) else { return }
         deleting = []; actionBusy = true
         Task { @MainActor in
             var completed = 0
@@ -3624,7 +3682,7 @@ private extension ChatScreen {
                         throw APIError(status: 409, message: "原消息已改变，请刷新会话后重试。")
                     }
                     let result = try await store.messageAction("delete", chatID: chat.id, messageID: item.id,
-                                                               options: ["revoke": revoke])
+                                                               options: ["revoke": true])
                     pending = pending || result.pending == true
                     completed += 1
                 }
@@ -3651,7 +3709,7 @@ private extension ChatScreen {
             } label: { Label("多选", systemImage: "checkmark.circle") }
             if canDelete(message) {
                 Button(role: .destructive) { requestDelete([message]) } label: {
-                    Label(message.outgoing ? "删除或撤回" : "仅为自己删除", systemImage: "trash")
+                    Label("删除", systemImage: "trash")
                 }
             }
         }

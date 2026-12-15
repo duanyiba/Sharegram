@@ -36,7 +36,11 @@ if emoji.get('version') != 'v17.0.3' or len(emoji.get('assets', {})) != 24:
 for code, expected in emoji['assets'].items():
     if not code.isascii() or not all(c in '0123456789abcdef' for c in code):
         raise SystemExit('Invalid bundled emoji name.')
-    png = (root / 'BridgeChat/Assets.xcassets' / f'emoji-{code}.imageset' / f'{code}.png').read_bytes()
+    imageset = root / 'BridgeChat/Assets.xcassets' / f'emoji-{code}.imageset'
+    contents = json.loads((imageset / 'Contents.json').read_text(encoding='utf-8'))
+    if contents.get('images') != [{'filename': f'{code}.png', 'idiom': 'universal'}]:
+        raise SystemExit('Bundled emoji is missing from the asset catalog: ' + code)
+    png = (imageset / f'{code}.png').read_bytes()
     if (png[:8] != b'\x89PNG\r\n\x1a\n' or struct.unpack('>II', png[16:24]) != (72, 72)
             or hashlib.sha256(png).hexdigest() != expected or f'code: "{code}"' not in ui):
         raise SystemExit('Bundled emoji mismatch: ' + code)

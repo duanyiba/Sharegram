@@ -59,11 +59,12 @@ struct AuthReply: Decodable {
     let license_kind: String?
     let content_policy: String?
     let content_scope: String?
+    let telegram_username: String?
     let hasContentContract: Bool
 
     private enum CodingKeys: String, CodingKey {
         case token, state, mode, detail, user, server_time, expires_at
-        case license_kind, content_policy, content_scope
+        case license_kind, content_policy, content_scope, telegram_username
     }
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
@@ -83,12 +84,14 @@ struct AuthReply: Decodable {
         }
         let kind = field(.license_kind), policy = field(.content_policy), scope = field(.content_scope)
         license_kind = kind.0; content_policy = policy.0; content_scope = scope.0
+        telegram_username = try values.decodeIfPresent(String.self, forKey: .telegram_username)
         hasContentContract = kind.1 && policy.1 && scope.1
     }
 
     var licenseKind: LicenseKind? {
         guard hasContentContract, let raw = license_kind, let kind = LicenseKind(rawValue: raw),
-              content_policy == (kind == .exclusive ? "telegram_full" : "explicit_contacts_v1"),
+              (kind == .exclusive ? content_policy == "telegram_full" :
+                ["explicit_contacts_v1", "since_activation_all_v1"].contains(content_policy ?? "")),
               let scope = content_scope, !scope.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
         return kind
     }
@@ -105,7 +108,10 @@ struct AuthReply: Decodable {
     var contentDescription: String {
         switch licenseKind {
         case .exclusive: return "专属卡显示 Telegram 账号原有的好友和会话。"
-        case .timed: return "时长卡仅显示本人本期添加好友并主动发起的私聊，不显示此前旧内容或其他会话。"
+        case .timed:
+            return content_policy == "since_activation_all_v1"
+                ? "时长卡可查看本期收到的新消息；到期后将清理此 Telegram 账号可见的聊天和联系人。"
+                : "时长卡仅显示本人本期添加好友并主动发起的私聊，不显示此前旧内容或其他会话。"
         case nil: return "正在确认卡类型与数据范围。"
         }
     }
