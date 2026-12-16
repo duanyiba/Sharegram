@@ -26,6 +26,7 @@ for mode in [nil, "", "demo", "unconfigured", "unknown"] as [String?] {
 let readyPayload = payload(mode: "telegram", state: "ready", assigned: true)
 let ready = try decode(readyPayload)
 check(ready.canChat && !ready.canActivate && ready.licenseKind == .exclusive, "exclusive full policy permits ready content")
+check(ready.canUseCommunities, "exclusive card permits supported community routes")
 let noAccount = try decode(payload(mode: "telegram", state: "ready", assigned: false))
 check(!noAccount.canChat && !noAccount.canActivate, "ready without current use right denied")
 let unassignedPayload = payload(mode: "telegram", state: "unassigned", assigned: false)
@@ -39,12 +40,14 @@ var timedPayload = readyPayload
 timedPayload["license_kind"] = "timed"; timedPayload["content_policy"] = "explicit_contacts_v1"
 let timed = try decode(timedPayload)
 check(timed.canChat && timed.licenseKind == .timed, "timed isolated policy permits ready content")
+check(!timed.canUseCommunities, "legacy timed card cannot enter out-of-scope communities")
 check(timed.contentIdentity != ready.contentIdentity, "card kind and policy are part of content identity")
 var allIncomingTimed = timedPayload
 allIncomingTimed["content_policy"] = "since_activation_all_v1"
 allIncomingTimed["telegram_username"] = "bridgegram_user"
 let newTimed = try decode(allIncomingTimed)
 check(newTimed.canChat && newTimed.licenseKind == .timed, "new timed policy permits current-period incoming messages")
+check(newTimed.canUseCommunities, "new timed card can enter its scoped groups and channels")
 check(newTimed.telegram_username == "bridgegram_user", "current Telegram handle decodes for settings")
 check(newTimed.contentIdentity != timed.contentIdentity, "new timed policy replaces old isolated content identity")
 var previousTimed = timedPayload; previousTimed["content_policy"] = "since_activation"

@@ -739,7 +739,7 @@ import CryptoKit
     }
     func replaceVisible(_ ids: Set<String>) { visibleIDs = ids }
     func community(_ id: String) async throws -> Community {
-        guard auth?.licenseKind == .exclusive, id.hasPrefix("-") else {
+        guard auth?.canUseCommunities == true, id.hasPrefix("-") else {
             throw APIError(status: 403, message: "此账号未开通群组或频道。")
         }
         let info: Community = try await authorized("v1/chats/info", method: "POST", body: ["chat_id": id])
@@ -747,7 +747,7 @@ import CryptoKit
         return info
     }
     func groupMembers(_ id: String, query: String) async throws -> [Contact] {
-        guard auth?.licenseKind == .exclusive, id.hasPrefix("-") else { throw CancellationError() }
+        guard auth?.canUseCommunities == true, id.hasPrefix("-") else { throw CancellationError() }
         let result: GroupMembers = try await authorized("v1/chats/members", method: "POST",
                                                       body: ["chat_id": id, "query": query])
         try Task.checkCancellation()
@@ -757,7 +757,7 @@ import CryptoKit
         try await authorized("v1/links/resolve", method: "POST", body: ["url": url])
     }
     func joinCommunity(title: String, url: String? = nil, chatID: String? = nil) async throws -> TelegramDestination {
-        guard auth?.licenseKind == .exclusive, (url == nil) != (chatID == nil) else { throw CancellationError() }
+        guard auth?.canUseCommunities == true, (url == nil) != (chatID == nil) else { throw CancellationError() }
         var body: [String: Any] = ["expected_title": title, "confirm": true]
         if let url = url { body["url"] = url }
         if let chatID = chatID { body["chat_id"] = chatID }
@@ -765,7 +765,7 @@ import CryptoKit
     }
     func openDestination(_ result: TelegramDestination) throws {
         try Task.checkCancellation()
-        guard foreground, !isExpired(), phase == .ready, auth?.licenseKind == .exclusive,
+        guard foreground, !isExpired(), phase == .ready, auth?.canUseCommunities == true,
               let destination = result.chat, destination.id.hasPrefix("-"),
               (try? chatPath(destination.id)) != nil,
               result.message_id.map({ validMessageID($0) }) ?? true else {

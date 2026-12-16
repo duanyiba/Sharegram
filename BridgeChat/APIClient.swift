@@ -117,6 +117,10 @@ struct AuthReply: Decodable {
     }
 
     var canChat: Bool { contentIdentity != nil }
+    var canUseCommunities: Bool {
+        canChat && (licenseKind == .exclusive ||
+                    (licenseKind == .timed && content_policy == "since_activation_all_v1"))
+    }
     var licenseExpiry: Double? { expires_at ?? user?.license_expires_at }
     var canRenewTimedLicense: Bool {
         guard canChat, licenseKind == .timed, let expiry = licenseExpiry, let now = server_time,
