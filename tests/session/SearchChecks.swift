@@ -104,6 +104,33 @@ extension SessionChecks {
         let repeatedAdd = await store.addSearchPublicContact(publicPerson)
         check(!repeatedAdd && APIClient.addedUsernames.count == beforeAdds + 1, "public result cannot be submitted twice after success")
 
+        APIClient.searchOverride = APIClient.json(["contacts":[], "chats":[], "messages":[],
+            "has_more":false, "partial":false, "public_chats":[
+                ["id":"-10020", "title":"Public channel", "username":"public_channel",
+                 "is_channel":true, "is_group":false]]])
+        store.updateSearchQuery("@public_channel"); await store.retrySearch()
+        check(store.searchPublicChats.count == 1 && store.searchPublicChats[0].username == "public_channel"
+              && store.searchChats.isEmpty && store.searchErrorMessage == nil,
+              "exact public channel lookup keeps public metadata separate from scoped chats")
+        store.clearSearch()
+        check(store.searchPublicChats.isEmpty, "leaving search clears public channel results")
+        APIClient.searchOverride = APIClient.json(["contacts":[], "chats":[], "messages":[],
+            "has_more":false, "partial":false, "public_chats":[
+                ["id":"-10021", "title":"Short public group", "username":"go",
+                 "is_channel":false, "is_group":true]]])
+        store.updateSearchQuery("@go"); await store.retrySearch()
+        check(store.searchPublicChats.first?.username == "go" && store.searchErrorMessage == nil,
+              "short collectible public username remains a valid group result")
+        store.clearSearch()
+        APIClient.searchOverride = APIClient.json(["contacts":[], "chats":[], "messages":[],
+            "has_more":false, "partial":false, "public_chats":[
+                ["id":"-10020", "title":"Wrong channel", "username":"different_channel",
+                 "is_channel":true, "is_group":false]]])
+        store.updateSearchQuery("@public_channel"); await store.retrySearch()
+        check(store.searchPublicChats.isEmpty && store.searchErrorMessage != nil,
+              "mismatched exact public username is rejected before display")
+        APIClient.searchOverride = nil
+
         store.updateSearchQuery("@new_friend"); await store.retrySearch()
         APIClient.holdNextContactAdd = true
         let lateAdd = Task { await store.addSearchPublicContact(publicPerson) }

@@ -378,19 +378,20 @@ struct GlobalSearchScreen: View {
     @State private var lifecycle = UUID()
     @FocusState private var queryFocused: Bool
     private var hasResults: Bool {
-        !store.searchContacts.isEmpty || !store.searchChats.isEmpty || !store.searchMessages.isEmpty || !store.searchPublicUsers.isEmpty
+        !store.searchContacts.isEmpty || !store.searchChats.isEmpty || !store.searchMessages.isEmpty ||
+            !store.searchPublicUsers.isEmpty || !store.searchPublicChats.isEmpty
     }
     var body: some View {
         VStack(spacing: 0) {
             if store.selectedSearchMessage != nil {
                 SearchContextScreen { if store.openSearchContextChat() { dismiss() } }
-                    .telegramLinks { dismiss() }
             } else {
                 searchField
                 results
             }
         }
         .background(ChatTheme.surface.ignoresSafeArea())
+        .telegramLinks { dismiss() }
         .navigationTitle(store.selectedSearchMessage == nil ? "搜索" : "消息上下文").navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .navigationBarLeading) {
@@ -428,7 +429,7 @@ struct GlobalSearchScreen: View {
         .onChange(of: query) { viewedPerson = nil; pendingPublicUser = nil; confirmAdd = false; store.updateSearchQuery($0) }
         .onChange(of: store.auth?.contentIdentity) { _ in close() }
         .onChange(of: store.phase) { if $0 != .ready { close() } }
-        .onChange(of: scenePhase) { if $0 != .active { close() } }
+        .onChange(of: scenePhase) { if $0 == .background { close() } }
     }
     private var searchField: some View {
         HStack(spacing: 9) {
@@ -474,6 +475,26 @@ struct GlobalSearchScreen: View {
                     }
                 } header: { Text("公开用户") }
             }
+            if !store.searchPublicChats.isEmpty {
+                Section {
+                    ForEach(store.searchPublicChats) { community in
+                        if let url = URL(string: "https://t.me/" + community.username) {
+                            Link(destination: url) {
+                                HStack(spacing: 12) {
+                                    Avatar(title: community.title, size: 48)
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text(community.title).font(.headline).foregroundColor(.primary).lineLimit(1)
+                                        Text("@" + community.username + " · " + (community.is_channel ? "频道" : "群组"))
+                                            .font(.subheadline).foregroundColor(.secondary).lineLimit(1)
+                                    }
+                                    Spacer(minLength: 4)
+                                    Image(systemName: "chevron.right").font(.caption).foregroundColor(.secondary)
+                                }.frame(minHeight: 54)
+                            }.buttonStyle(.plain).accessibilityHint("查看公开资料，确认后加入")
+                        }
+                    }
+                } header: { Text("公开群组与频道") }
+            }
             if !store.searchChats.isEmpty {
                 Section {
                     ForEach(store.searchChats) { chat in
@@ -506,7 +527,7 @@ struct GlobalSearchScreen: View {
                     VStack(spacing: 12) {
                         Image(systemName: "magnifyingglass").font(.system(size: 34, weight: .light)).foregroundColor(ChatTheme.accent)
                         Text(store.searchQuery.isEmpty ? "搜索好友、会话和消息" : store.searchHasMore ? "本页没有匹配" : "没有找到结果").font(.headline)
-                        Text(store.searchQuery.isEmpty ? "输入关键词搜索，也可以用完整的 @用户名 精确查找新好友。" : store.searchHasMore ? "可继续搜索，查看更多结果。" : "试试其他关键词，或输入完整的 @用户名。")
+                        Text(store.searchQuery.isEmpty ? "输入关键词，也可以用完整的 @用户名 查找公开用户、群组和频道。" : store.searchHasMore ? "可继续搜索，查看更多结果。" : "试试其他关键词，或输入完整的 @用户名。")
                             .font(.subheadline).foregroundColor(.secondary).multilineTextAlignment(.center)
                     }.frame(maxWidth: .infinity).padding(.vertical, 44)
                 }.listRowBackground(Color.clear)
@@ -937,7 +958,10 @@ struct ChatScreen: View {
     private var canCompose: Bool {
         writable && !store.busy && !actionBusy && sendingStickerID == nil && store.chat?.id == chat.id && store.auth?.canChat == true
     }
-    private var writable: Bool { chat.canCompose && community?.can_send != false }
+    private var writable: Bool {
+        guard let current = store.chat, current.id == chat.id else { return false }
+        return current.canCompose && (chat.isChannel || community?.can_send != false)
+    }
     private var composerLimit: Int { editing?.edit_kind == "caption" ? 1024 : 4096 }
     private var canSend: Bool {
         canCompose && (editing?.edit_kind == "caption" || !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -1104,8 +1128,8 @@ struct ChatScreen: View {
             store.jumpMessageID = nil
             jump(id)
         }
-        .task(id: chat.can_send) {
-            guard !isPrivateChat else { return }
+        .task(id: scenePhase) {
+            guard !isPrivateChat, scenePhase == .active else { return }
             if let info = try? await store.community(chat.id), !Task.isCancelled { community = info }
         }
         .onChange(of: composerFocused) { if $0 { showingStickers = false } }
@@ -1321,6 +1345,14 @@ private struct MessageBubble: View {
                     authorAndQuote
                     StickerArtwork(sticker: sticker, sending: false, onSelect: nil)
                         .id(sticker.id).frame(width: 148, height: 148)
+                    metadata.padding(.horizontal, 9).padding(.vertical, 4)
+                        .background(ChatTheme.surface.opacity(0.9), in: Capsule())
+                }
+            } else if message.emoji_only == true {
+                VStack(alignment: message.outgoing ? .trailing : .leading, spacing: 4) {
+                    authorAndQuote
+                    Text(message.text).font(.system(size: 76)).lineLimit(1)
+                        .minimumScaleFactor(0.55).accessibilityLabel("表情 \(message.text)")
                     metadata.padding(.horizontal, 9).padding(.vertical, 4)
                         .background(ChatTheme.surface.opacity(0.9), in: Capsule())
                 }
@@ -1586,7 +1618,7 @@ private struct StickerArtwork: View {
                         useEmoji = onSelect == nil && !sticker.emoji.isEmpty
                     }
                 } catch {
-                    if !Task.isCancelled { useEmoji = false }
+                    if !Task.isCancelled { useEmoji = onSelect == nil && !sticker.emoji.isEmpty }
                 }
             }
     }
@@ -1637,8 +1669,7 @@ private struct ComposerTextView: UIViewRepresentable {
         if !focused && view.isFirstResponder { view.resignFirstResponder() }
         context.coordinator.resize(view)
     }
-    final class Coordinator: NSObject, UITextViewDelegate {
-        var parent: ComposerTextView
+    final class Coordinator: NSObject, UITextVar parent: ComposerTextView
         init(_ parent: ComposerTextView) { self.parent = parent }
         func textView(_ view: UITextView, shouldChangeTextIn range: NSRange, replacementText text: String) -> Bool {
             parent.mentions = parent.mentions.compactMap { $0.edited(range: range, replacement: text) }
@@ -2049,11 +2080,13 @@ private struct PersonProfileScreen: View {
                 }.frame(maxWidth: 460).padding(24).frame(maxWidth: .infinity)
             }.background(ChatTheme.canvas.ignoresSafeArea())
                 .navigationTitle("个人资料").navigationBarTitleDisplayMode(.inline)
-                .toolbar { ToolbarItem(placement: .navigationBarTrailing) { Button("完成") { dismiss() } } }
-        }.tint(ChatTheme.accent)
+                .toolbar { ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("完成") { dismiss() }.disabled(store.addingContact)
+                } }
+        }.tint(ChatTheme.accent).interactiveDismissDisabled(store.addingContact)
         .telegramLinks { dismiss() }
         .task(id: attempt) { await load() }
-        .onChange(of: scenePhase) { if $0 != .active { close() } }
+        .onChange(of: scenePhase) { if $0 == .background { close() } }
         .onChange(of: store.auth?.contentIdentity) { _ in close() }
         .onChange(of: store.phase) { if $0 != .ready { close() } }
     }
@@ -2061,6 +2094,27 @@ private struct PersonProfileScreen: View {
         if let openChat = openChat {
             Button { dismiss(); openChat() } label: { Label("发消息", systemImage: "bubble.left.fill") }
                 .buttonStyle(ChatPrimaryButtonStyle())
+        } else if case let .member(chatID, userID) = source, let person = profile?.user, person.id == userID {
+            if let friend = store.contacts.first(where: { $0.id == userID }) {
+                Button { Task { await store.openContact(friend) } } label: {
+                    Label("发消息", systemImage: "bubble.left.fill")
+                }.buttonStyle(ChatPrimaryButtonStyle()).disabled(store.openingContactID != nil)
+            } else {
+                Button { confirmAdd = true } label: {
+                    Label("添加好友", systemImage: "person.badge.plus")
+                }.buttonStyle(ChatPrimaryButtonStyle()).disabled(store.addingContact || store.loadingContacts)
+                    .confirmationDialog("添加「\(person.display_name)」为好友？", isPresented: $confirmAdd, titleVisibility: .visible) {
+                        Button("确认添加好友") {
+                            Task { _ = await store.addMemberContact(chatID: chatID, userID: userID) }
+                        }
+                        Button("取消", role: .cancel) { }
+                    } message: {
+                        Text("使用当前 Telegram 账号添加这位群成员。不会共享手机号。")
+                    }
+            }
+            if let message = store.contactsErrorMessage {
+                Text(message).font(.footnote).foregroundColor(.red)
+            }
         } else if case .username = source, let person = profile?.user {
             Button { confirmAdd = true } label: { Label("添加好友", systemImage: "person.badge.plus") }
                 .buttonStyle(ChatPrimaryButtonStyle()).disabled(store.searchActionID != nil)
@@ -2075,9 +2129,32 @@ private struct PersonProfileScreen: View {
             if let message = store.searchErrorMessage {
                 Text(message).font(.footnote).foregroundColor(.red)
             }
+        } else if case .handle = source, let person = profile?.user, let username = person.username {
+            if let friend = store.contacts.first(where: { $0.id == person.id }) {
+                Button { Task { await store.openContact(friend) } } label: {
+                    Label("发消息", systemImage: "bubble.left.fill")
+                }.buttonStyle(ChatPrimaryButtonStyle()).disabled(store.openingContactID != nil)
+            } else {
+                Button { confirmAdd = true } label: {
+                    Label("添加好友", systemImage: "person.badge.plus")
+                }.buttonStyle(ChatPrimaryButtonStyle()).disabled(store.addingContact || store.loadingContacts)
+                    .confirmationDialog("添加 @\(username) 为好友？", isPresented: $confirmAdd, titleVisibility: .visible) {
+                        Button("确认添加好友") {
+                            Task { _ = await store.addContact(username, expectedUserID: person.id) }
+                        }
+                        Button("取消", role: .cancel) { }
+                    }
+            }
+            if let message = store.contactsErrorMessage {
+                Text(message).font(.footnote).foregroundColor(.red)
+            }
         } else if case .chat = source {
             Button { dismiss() } label: { Label("返回聊天", systemImage: "bubble.left.fill") }
                 .buttonStyle(ChatPrimaryButtonStyle())
+        }
+        if store.addingContact {
+            ProgressView("正在向 Telegram 添加好友，已提交的操作不能撤销。")
+                .font(.footnote).frame(maxWidth: .infinity, alignment: .leading)
         }
     }
     private func load() async {
@@ -2088,6 +2165,10 @@ private struct PersonProfileScreen: View {
             guard !Task.isCancelled, identity == store.auth?.contentIdentity else { return }
             profile = result
             photo = result.avatar.flatMap { Data(base64Encoded: $0) }.flatMap { UIImage(data: $0) }
+            switch source {
+            case .member, .handle: await store.refreshContacts()
+            default: break
+            }
         } catch {
             guard !Task.isCancelled, identity == store.auth?.contentIdentity else { return }
             self.error = error.localizedDescription
@@ -2374,7 +2455,9 @@ private struct TelegramRouter: ViewModifier {
             }
             .alert(prompt?.title ?? "邀请", isPresented: Binding(get: { prompt != nil }, set: { if !$0 { prompt = nil } })) {
                 Button(prompt?.is_channel == true ? "加入频道" : "加入群组") {
-                    if let invite = prompt, let url = invitationURL { resolve(url, joining: invite.title) }
+                    if let invite = prompt, let url = invitationURL {
+                        resolve(url, joining: invite.title, expectedChatID: invite.chat_id)
+                    }
                 }
                 Button("取消", role: .cancel) {}
             } message: {
@@ -2416,7 +2499,7 @@ private struct TelegramRouter: ViewModifier {
             external = url
         }
     }
-    private func resolve(_ url: String, joining title: String? = nil) {
+    private func resolve(_ url: String, joining title: String? = nil, expectedChatID: String? = nil) {
         route?.cancel()
         loading = true
         let identity = store.auth?.contentIdentity
@@ -2424,7 +2507,10 @@ private struct TelegramRouter: ViewModifier {
             defer { if !Task.isCancelled { loading = false } }
             do {
                 let reply: TelegramDestination
-                if let title = title { reply = try await store.joinCommunity(title: title, url: url) }
+                if let title = title {
+                    reply = try await store.joinCommunity(title: title, url: url,
+                                                          expectedChatID: expectedChatID)
+                }
                 else { reply = try await store.resolveLink(url) }
                 guard !Task.isCancelled, identity == store.auth?.contentIdentity else { return }
                 if let preview = reply.preview {
@@ -2727,7 +2813,7 @@ private final class ComposerTemporaryFile: Identifiable {
     let url: URL
     init(filename: String, bytes: Data? = nil) throws {
         let folder = FileManager.default.temporaryDirectory
-            .appendingPathComponent("BridgeOutgoing-" + UUID().uuidString, isDirectory: true)
+            .appendingPathComponent("BridgeOutgoing-" + UUD().uuidString, isDirectory: true)
         let file = folder.appendingPathComponent(filename)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false,
                                                attributes: [.protectionKey: FileProtectionType.complete])
@@ -3926,7 +4012,9 @@ private extension MessageMedia {
 
 private extension Message {
     var mediaKey: String {
-        chat_id + "/" + id + "/" + (media?.preview ?? "") + "/" + (media?.file ?? "")
+        chat_id + "/" + id + "/" + (media?.preview ?? "") + "/" + (media?.file ?? "") + "/"
+            + String(media?.mini_preview?.hashValue ?? 0) + "/" + String(media?.mini_preview?.utf8.count ?? 0)
+            + "/" + String(describing: media?.spoiler == true) + "/" + String(describing: media?.protected == true)
     }
 }
 
@@ -3952,6 +4040,16 @@ private enum MediaDisplay {
               media.protected != true, let identity = store.auth?.contentIdentity,
               let data = try? await bytes(message, "preview", store), !Task.isCancelled,
               store.phase == .ready, identity == store.auth?.contentIdentity else { return nil }
+        return decoded(data, maxSide: maxSide)
+    }
+
+    @MainActor static func mini(_ message: Message, store: SessionStore, maxSide: Int) -> UIImage? {
+        guard let media = message.media, media.spoiler != true, media.protected != true,
+              store.phase == .ready, store.auth?.canChat == true,
+              let encoded = media.mini_preview, encoded.utf8.count <= 22_000,
+              let data = Data(base64Encoded: encoded), (4...16_384).contains(data.count),
+              data.starts(with: [0xFF, 0xD8]), data.suffix(2).elementsEqual([0xFF, 0xD9])
+        else { return nil }
         return decoded(data, maxSide: maxSide)
     }
 
@@ -4004,18 +4102,27 @@ private struct MessageMediaView: View {
     let message: Message
     let availableWidth: CGFloat?
     @State private var thumbnail: UIImage?
+    @State private var thumbnailKey: String?
+    @State private var thumbnailIdentity: ContentIdentity?
     @State private var placeholder = true
     @State private var focused: Message?
+    private var safeThumbnail: UIImage? {
+        guard scenePhase == .active, store.phase == .ready, store.auth?.canChat == true,
+              thumbnailIdentity != nil, message.media?.spoiler != true,
+              message.media?.protected != true, thumbnailKey == message.mediaKey,
+              thumbnailIdentity == store.auth?.contentIdentity else { return nil }
+        return thumbnail
+    }
 
     var body: some View {
         Group {
             if let media = message.media {
                 VStack(alignment: .leading, spacing: 8) {
                     if media.kind == "link", media.has_text == true { RichMessageText(message: message) }
-                    if media.kind == "photo" { photo(media) } else { card(media) }
+                    if media.kind == "photo" { ph) } else { card(media) }
                     if media.kind != "link", media.has_text == true {
                         RichMessageText(message: message)
-                            .frame(width: media.kind == "photo" ? thumbnail.map(imageDisplaySize)?.width ?? 180 : nil,
+                            .frame(width: media.kind == "photo" ? safeThumbnail.map(imageDisplaySize)?.width ?? 180 : nil,
                                    alignment: .leading)
                     }
                 }
@@ -4024,17 +4131,19 @@ private struct MessageMediaView: View {
             }
         }
         .task(id: message.mediaKey) {
-            thumbnail = nil
-            placeholder = true
+            let key = message.mediaKey, identity = store.auth?.contentIdentity
+            thumbnailKey = key; thumbnailIdentity = identity
+            thumbnail = scenePhase == .active ? MediaDisplay.mini(message, store: store, maxSide: 840) : nil
+            placeholder = thumbnail == nil
             let image = await MediaDisplay.preview(message, store: store, maxSide: 840)
-            guard !Task.isCancelled else { return }
-            thumbnail = image
+            guard !Task.isCancelled, key == message.mediaKey, identity == store.auth?.contentIdentity else { return }
+            if let image = image { thumbnail = image }
             placeholder = false
         }
         .sheet(item: $focused) { MediaFocusViewer(message: $0, inChat: false) }
-        .onChange(of: store.auth?.contentIdentity) { _ in focused = nil; thumbnail = nil }
+        .onChange(of: store.auth?.contentIdentity) { _ in focused = nil; thumbnail = nil; thumbnailIdentity = nil }
         .onChange(of: scenePhase) { if $0 == .background { focused = nil; thumbnail = nil } }
-        .onDisappear { thumbnail = nil }
+        .onDisappear { thumbnail = nil; thumbnailKey = nil; thumbnailIdentity = nil }
     }
 
     private func open() {
@@ -4046,10 +4155,10 @@ private struct MessageMediaView: View {
     }
 
     @ViewBuilder private func photo(_ media: MessageMedia) -> some View {
-        if media.file != nil || thumbnail != nil {
+        if media.file != nil || safeThumbnail != nil {
             Button { open() } label: {
                 Group {
-                    if let thumbnail = thumbnail {
+                    if let thumbnail = safeThumbnail {
                         let size = imageDisplaySize(thumbnail)
                         Image(uiImage: thumbnail).resizable().scaledToFit()
                             .frame(width: size.width, height: size.height)
@@ -4067,7 +4176,8 @@ private struct MessageMediaView: View {
                 .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .stroke(Color.primary.opacity(0.045), lineWidth: 0.5))
                 .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-            }.buttonStyle(.plain).accessibilityLabel("查看图片")
+            }.buttonStyle(.plain).disabled(!media.canOpen)
+                .accessibilityLabel(media.canOpen ? "查看图片" : "图片预览")
         } else {
             Label(MediaDisplay.status(media), systemImage: "photo").font(.subheadline).foregroundColor(.secondary)
         }
@@ -4087,7 +4197,7 @@ private struct MessageMediaView: View {
 
     private func card(_ media: MessageMedia) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            if let thumbnail = thumbnail {
+            if let thumbnail = safeThumbnail {
                 if media.isPlayback && media.file != nil {
                     Button { open() } label: {
                         Image(uiImage: thumbnail).resizable().scaledToFit().frame(maxWidth: .infinity, maxHeight: 170)
@@ -4290,13 +4400,23 @@ private struct ChatMediaBrowser: View {
 
 private struct ChatMediaTile: View {
     @EnvironmentObject private var store: SessionStore
+    @Environment(\.scenePhase) private var scenePhase
     let message: Message
     @State private var thumbnail: UIImage?
+    @State private var thumbnailKey: String?
+    @State private var thumbnailIdentity: ContentIdentity?
+    private var safeThumbnail: UIImage? {
+        guard scenePhase == .active, store.phase == .ready, store.auth?.canChat == true,
+              thumbnailIdentity != nil, message.media?.spoiler != true,
+              message.media?.protected != true, thumbnailKey == message.mediaKey,
+              thumbnailIdentity == store.auth?.contentIdentity else { return nil }
+        return thumbnail
+    }
     var body: some View {
         Color(.secondarySystemFill).aspectRatio(1, contentMode: .fit)
             .overlay(GeometryReader { proxy in
                 ZStack {
-                    if let image = thumbnail {
+                    if let image = safeThumbnail {
                         Image(uiImage: image).resizable().scaledToFill()
                             .frame(width: proxy.size.width, height: proxy.size.height).clipped()
                     } else if let media = message.media {
@@ -4325,11 +4445,15 @@ private struct ChatMediaTile: View {
             .accessibilityElement(children: .ignore)
             .accessibilityLabel((message.media?.title ?? "媒体") + " " + Date(timeIntervalSince1970: message.date).formatted())
             .task(id: message.mediaKey) {
-                thumbnail = nil
+                let key = message.mediaKey, identity = store.auth?.contentIdentity
+                thumbnailKey = key; thumbnailIdentity = identity
+                thumbnail = MediaDisplay.mini(message, store: store, maxSide: 360)
                 let result = await MediaDisplay.preview(message, store: store, maxSide: 360)
-                if !Task.isCancelled { thumbnail = result }
+                if !Task.isCancelled, key == message.mediaKey, identity == store.auth?.contentIdentity,
+                   let result = result { thumbnail = result }
             }
-            .onDisappear { thumbnail = nil }
+            .onChange(of: store.auth?.contentIdentity) { _ in thumbnail = nil; thumbnailIdentity = nil }
+            .onDisappear { thumbnail = nil; thumbnailKey = nil; thumbnailIdentity = nil }
     }
 }
 

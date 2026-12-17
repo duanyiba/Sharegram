@@ -167,7 +167,9 @@ struct Chat: Decodable, Identifiable {
     var can_send: Bool? = nil
     var isChannel: Bool { is_channel == true }
     var isGroup: Bool { !isChannel && (is_group ?? id.hasPrefix("-")) }
-    var canCompose: Bool { !isChannel && can_send != false }
+    // Channels require an explicit permission result from the community
+    // details endpoint. A chat-list preview alone cannot grant posting.
+    var canCompose: Bool { isChannel ? can_send == true : can_send != false }
     var isPinned: Bool { is_pinned == true }
     init(id: String, title: String, last_message: String, unread_count: Int, is_pinned: Bool? = nil) {
         self.id = id; self.title = title; self.last_message = last_message
@@ -183,6 +185,7 @@ struct Message: Decodable, Identifiable {
     let status: String?
     let is_read: Bool?
     let sticker: Sticker?
+    let emoji_only: Bool?
     let sender: Contact?
     let reply: MessageQuote?
     let entities: [RichEntity]?
@@ -192,10 +195,12 @@ struct Message: Decodable, Identifiable {
     var edited: Bool? = nil
     var forwarded: Bool? = nil
     init(id: String, chat_id: String, text: String, outgoing: Bool, date: Double, status: String?,
-         is_read: Bool? = nil, sticker: Sticker? = nil, sender: Contact? = nil, reply: MessageQuote? = nil,
+         is_read: Bool? = nil, sticker: Sticker? = nil, emoji_only: Bool? = nil,
+         sender: Contact? = nil, reply: MessageQuote? = nil,
          entities: [RichEntity]? = nil, media: MessageMedia? = nil) {
         self.id = id; self.chat_id = chat_id; self.text = text; self.outgoing = outgoing
         self.date = date; self.status = status; self.is_read = is_read; self.sticker = sticker
+        self.emoji_only = emoji_only
         self.sender = sender; self.reply = reply; self.entities = entities; self.media = media
     }
     var snippet: String {
@@ -221,6 +226,7 @@ struct TelegramInvite: Decodable {
     let description: String?
     let member_count: Int?
     let is_channel: Bool
+    let chat_id: String?
 }
 struct TelegramDestination: Decodable {
     let chat: Chat?
@@ -270,6 +276,7 @@ struct MessageMedia: Decodable {
     let filename: String?
     let duration: Int?
     let preview: String?
+    var mini_preview: String? = nil
     let file: String?
     let options: [String]?
     let protected: Bool?
@@ -278,11 +285,11 @@ struct MessageMedia: Decodable {
 
     init(kind: String, title: String = "", detail: String? = nil, url: String? = nil,
          size: Int? = nil, filename: String? = nil, duration: Int? = nil,
-         preview: String? = nil, file: String? = nil, options: [String]? = nil,
+         preview: String? = nil, mini_preview: String? = nil, file: String? = nil, options: [String]? = nil,
          protected: Bool? = nil, spoiler: Bool? = nil, has_text: Bool? = nil) {
         self.kind = kind; self.title = title; self.detail = detail; self.url = url
         self.size = size; self.filename = filename; self.duration = duration
-        self.preview = preview; self.file = file; self.options = options
+        self.preview = preview; self.mini_preview = mini_preview; self.file = file; self.options = options
         self.protected = protected; self.spoiler = spoiler; self.has_text = has_text
     }
 }
@@ -388,12 +395,20 @@ struct SearchMessage: Decodable, Identifiable {
     let message: Message
     var id: String { chat.id + ":" + message.id }
 }
+struct PublicChat: Decodable, Identifiable {
+    let id: String
+    let title: String
+    let username: String
+    let is_channel: Bool
+    let is_group: Bool
+}
 struct SearchReply: Decodable {
     let contacts: [Contact]
     let chats: [Chat]
     let messages: [SearchMessage]
     let public_user: Contact?
     let public_users: [Contact]?
+    let public_chats: [PublicChat]?
     let has_more: Bool
     let next_cursor: String?
     let partial: Bool
@@ -486,7 +501,15 @@ final class APIClient: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
             let detail = try? JSONDecoder().decode(ErrorEnvelope.self, from: data)
             throw APIError(status: http.statusCode, message: detail?.error.message ?? "服务器请求失败（\(http.statusCode)）。", code: detail?.error.code)
         }
-        guard data.count <= 2 * 1024 * 1024 else { throw APIError(status: 0, message: "服务器响应过大。") }
+        // A loaded 200-message window can exceed 2 MiB with long Telegram
+        // text even after inline media previews are bounded. Other endpoints
+        // keep the smaller response cap.
+        let messagePage = method == "GET" && path.range(
+            of: "^v1/chats/-?[0-9]{1,16}/messages\\?limit=([1-9][0-9]{0,2})$",
+            options: .regularExpression) != nil
+        guard data.count <= (messagePage ? 8 : 2) * 1024 * 1024 else {
+            throw APIError(status: 0, message: "服务器响应过大。")
+        }
         return try JSONDecoder().decode(T.self, from: data)
     }
 

@@ -29,6 +29,7 @@ import CryptoKit
     @Published var searchChats: [Chat] = []
     @Published var searchMessages: [SearchMessage] = []
     @Published var searchPublicUsers: [Contact] = []
+    @Published var searchPublicChats: [PublicChat] = []
     var searchPublicUser: Contact? { searchPublicUsers.first }
     @Published var loadingSearch = false
     @Published var searchErrorMessage: String?
@@ -50,6 +51,8 @@ import CryptoKit
     private var expiryTask: Task<Void, Never>?
     private var deadline: TimeInterval?
     private var messageLimit = 50
+    private var lastFullMessagesAt: TimeInterval = 0
+    private var lastCommunityAt: TimeInterval = 0
     private var pendingText: String?
     private var pendingID: String?
     private var pendingChatID: String?
@@ -65,6 +68,7 @@ import CryptoKit
     private var messagesRequest: UUID?
     private var chatSelection = UUID()
     private var contactsRequest: UUID?
+    private var recentlyAddedContacts: [String: (contact: Contact, expiresAt: TimeInterval)] = [:]
     private var contactOpeningRequest: UUID?
     private var contactAddingRequest: UUID?
     private var busyOperation: UUID?
@@ -103,6 +107,8 @@ import CryptoKit
         poller?.cancel()
         if !active {
             epoch += 1
+            lastFullMessagesAt = 0
+            lastCommunityAt = 0
             expiryTask?.cancel(); expiryTask = nil; expiryValidationRequest = nil
             cancelLicenseRenewal()
             cancelChatAction()
@@ -134,12 +140,19 @@ import CryptoKit
                         guard revision == self.authorizationRevision else { continue }
                         self.applyAuth(reply)
                         if self.phase == .ready {
-                            await self.refreshChats(clearError: false)
-                            if self.chat != nil { try await self.refreshMessages() }
+                            // A full chat-list snapshot can take many upstream RPCs.
+                            // While a conversation is open, poll its authoritative
+                            // history first so incoming edits and deletions arrive
+                            // without waiting behind the hidden list refresh.
+                            if self.chat != nil { try await self.pollCurrentChat() }
+                            else { await self.refreshChats(clearError: false) }
                         }
                     } catch { if !Task.isCancelled { self.present(error) } }
                 }
-                do { try await Task.sleep(nanoseconds: 3_000_000_000) } catch { return }
+                // The visible conversation is cheaper to refresh than the
+                // entire chat list and needs a shorter foreground interval.
+                let interval: UInt64 = self.chat == nil ? 3_000_000_000 : 2_000_000_000
+                do { try await Task.sleep(nanoseconds: interval) } catch { return }
             }
         }
     }
@@ -349,6 +362,8 @@ import CryptoKit
             chatSelection = UUID(); busyOperation = nil; busy = false
             clearContactContent()
             chats = []; messages = []; chat = nil; hasMore = false
+            lastFullMessagesAt = 0
+            lastCommunityAt = 0
             chatsRequest = nil; messagesRequest = nil; loadingChats = false; loadingMessages = false
             visibleIDs = []; sentReadIDs = []
             pendingText = nil; pendingID = nil; pendingChatID = nil
@@ -381,6 +396,8 @@ import CryptoKit
             cancelLicenseRenewal()
             cancelChatAction()
             chats = []; messages = []; chat = nil; hasMore = false
+            lastFullMessagesAt = 0
+            lastCommunityAt = 0
             visibleIDs = []; sentReadIDs = []
             pendingText = nil; pendingID = nil; pendingChatID = nil
             resumeChatID = nil; chatsRequest = nil; messagesRequest = nil
@@ -424,14 +441,19 @@ import CryptoKit
         clearSearch()
         chatSelection = UUID()
         resumeChatID = nil; messagesRequest = nil; loadingMessages = false; errorMessage = nil
-        chat = selected; messages = []; messageLimit = 50; visibleIDs = []; sentReadIDs = []
+        var initial = selected
+        if initial.isChannel { initial.can_send = nil }
+        chat = initial; messages = []; messageLimit = 50; lastFullMessagesAt = 0
+        lastCommunityAt = 0
+        visibleIDs = []; sentReadIDs = []
         Task { await refreshCurrentChat() }
     }
     func back() {
         if let previous = previousChats.popLast() { open(previous); return }
         jumpMessageID = nil
         chatSelection = UUID()
-        chat = nil; messages = []; visibleIDs = []; sentReadIDs = []; resumeChatID = nil
+        chat = nil; messages = []; lastFullMessagesAt = 0; lastCommunityAt = 0
+        visibleIDs = []; sentReadIDs = []; resumeChatID = nil
         messagesRequest = nil; loadingMessages = false; hasMore = false; errorMessage = nil
         Task { await refreshChats() }
     }
@@ -525,7 +547,7 @@ import CryptoKit
               !searchQuery.isEmpty, searchQuery.count <= 100 else { return }
         searchTask?.cancel(); searchTask = nil
         searchGeneration = UUID(); searchRequest = nil
-        searchContacts = []; searchChats = []; searchMessages = []; searchPublicUsers = []
+        searchContacts = []; searchChats = []; searchMessages = []; searchPublicUsers = []; searchPublicChats = []
         searchCursor = nil; searchHasMore = false; searchPartial = false; searchNotice = nil
         clearSearchContext(); searchActionRequest = nil; searchActionID = nil
         await fetchSearch(nextPage: false)
@@ -560,12 +582,26 @@ import CryptoKit
                     throw APIError(status: 0, message: "公开用户名结果无法确认，请重新查找。")
                 }
             }
+            let publicChats = result.public_chats ?? []
+            for community in publicChats {
+                guard community.id.range(of: "^-[1-9][0-9]{0,15}$", options: .regularExpression) != nil,
+                      community.is_channel != community.is_group,
+                      !community.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                      community.title.count <= 256,
+                      community.username.range(of: "^[A-Za-z][A-Za-z0-9_]{0,31}$", options: .regularExpression) != nil,
+                      !query.hasPrefix("@") || community.username.caseInsensitiveCompare(String(query.dropFirst())) == .orderedSame else {
+                    throw APIError(status: 0, message: "公开群组或频道结果无法确认，请重新查找。")
+                }
+            }
             searchContacts = uniqueSearchItems((nextPage ? searchContacts : []) + result.contacts)
             searchChats = uniqueSearchItems((nextPage ? searchChats : []) + result.chats)
             searchMessages = uniqueSearchItems((nextPage ? searchMessages : []) + result.messages)
             let friendIDs = Set(searchContacts.map(\.id))
             searchPublicUsers = uniqueSearchItems((nextPage ? searchPublicUsers : []) + publicMatches)
                 .filter { !friendIDs.contains($0.id) }
+            let visibleChatIDs = Set(searchChats.map(\.id))
+            searchPublicChats = uniqueSearchItems((nextPage ? searchPublicChats : []) + publicChats)
+                .filter { !visibleChatIDs.contains($0.id) }
             let next = result.next_cursor.flatMap { $0.isEmpty ? nil : $0 }
             let validNext = result.has_more && next != nil && next != cursor
             searchCursor = validNext ? next : nil; searchHasMore = validNext
@@ -590,7 +626,7 @@ import CryptoKit
     func clearSearch() {
         searchTask?.cancel(); searchTask = nil
         searchGeneration = UUID(); searchRequest = nil; searchCursor = nil
-        searchQuery = ""; searchContacts = []; searchChats = []; searchMessages = []; searchPublicUsers = []
+        searchQuery = ""; searchContacts = []; searchChats = []; searchMessages = []; searchPublicUsers = []; searchPublicChats = []
         loadingSearch = false; searchHasMore = false; searchPartial = false; searchErrorMessage = nil; searchNotice = nil
         searchActionRequest = nil; searchActionID = nil
         clearSearchContext()
@@ -676,16 +712,24 @@ import CryptoKit
         open(context.chat); return true
     }
     func refreshContacts() async {
-        guard foreground, phase == .ready, auth?.canChat == true, !loadingContacts else { return }
+        guard foreground, phase == .ready, let identity = auth?.contentIdentity,
+              !loadingContacts else { return }
         let requestID = UUID(), requestEpoch = epoch
         contactsRequest = requestID; loadingContacts = true; contactsErrorMessage = nil
         defer { if contactsRequest == requestID { contactsRequest = nil; loadingContacts = false } }
         do {
             let result: ContactsReply = try await authorized("v1/contacts")
-            guard contactsRequest == requestID else { return }
-            contacts = result.contacts
+            guard contactsRequest == requestID, requestEpoch == epoch,
+                  auth?.contentIdentity == identity, foreground else { return }
+            let serverIDs = Set(result.contacts.map(\.id))
+            let now = ProcessInfo.processInfo.systemUptime
+            recentlyAddedContacts = recentlyAddedContacts.filter { entry in
+                !serverIDs.contains(entry.key) && entry.value.expiresAt > now
+            }
+            contacts = uniqueSearchItems(result.contacts + recentlyAddedContacts.values.map { $0.contact })
         } catch {
-            guard requestEpoch == epoch, contactsRequest == requestID, foreground,
+            guard requestEpoch == epoch, contactsRequest == requestID,
+                  auth?.contentIdentity == identity, foreground,
                   !(error is CancellationError), (error as? URLError)?.code != .cancelled else { return }
             contactsErrorMessage = (error as? APIError)?.status == 404
                 ? "服务器尚未支持好友功能，请联系管理员更新服务端。" : error.localizedDescription
@@ -712,25 +756,46 @@ import CryptoKit
     func cancelContactOpening() {
         contactOpeningRequest = nil; openingContactID = nil
     }
-    func addContact(_ input: String) async -> Bool {
-        guard foreground, phase == .ready, let identity = auth?.contentIdentity, !addingContact else { return false }
+    func addContact(_ input: String, expectedUserID: String? = nil) async -> Bool {
         var username = input.trimmingCharacters(in: .whitespacesAndNewlines)
         if username.hasPrefix("@") { username.removeFirst() }
         guard username.range(of: "^[A-Za-z][A-Za-z0-9_]{0,31}$", options: .regularExpression) != nil else {
             contactsErrorMessage = "用户名须为 1–32 位英文字母、数字或下划线，并以字母开头。"
             return false
         }
+        if let expectedUserID = expectedUserID, !validContactID(expectedUserID) { return false }
+        var body: [String: Any] = ["username": username]
+        if let expectedUserID = expectedUserID { body["expected_user_id"] = expectedUserID }
+        return await submitContactAdd(path: "v1/contacts", body: body, expectedUserID: expectedUserID)
+    }
+    func addMemberContact(chatID: String, userID: String) async -> Bool {
+        guard chatID.range(of: "^-[1-9][0-9]{0,15}$", options: .regularExpression) != nil,
+              validContactID(userID) else { return false }
+        return await submitContactAdd(path: "v1/contacts/member",
+                                      body: ["chat_id": chatID, "user_id": userID], expectedUserID: userID)
+    }
+    private func submitContactAdd(path: String, body: [String: Any], expectedUserID: String? = nil) async -> Bool {
+        guard foreground, phase == .ready, let identity = auth?.contentIdentity, !addingContact else { return false }
         let requestID = UUID(), requestEpoch = epoch
         contactAddingRequest = requestID; addingContact = true; contactsErrorMessage = nil
         defer { if contactAddingRequest == requestID { cancelContactAdding() } }
         do {
-            let result: ContactAddReply = try await authorized("v1/contacts", method: "POST", body: ["username": username])
+            let result: ContactAddReply = try await authorized(path, method: "POST", body: body)
             guard contactAddingRequest == requestID, requestEpoch == epoch, auth?.contentIdentity == identity else { return false }
+            guard validContactID(result.contact.id), expectedUserID == nil || result.contact.id == expectedUserID else {
+                throw APIError(status: 0, message: "成员身份已变化，请刷新后重试。")
+            }
             // Supersede an older list so it cannot erase the just-added contact.
             contactsRequest = nil; loadingContacts = false
             contacts.removeAll { $0.id == result.contact.id }; contacts.append(result.contact)
-            await refreshContacts()
-            return contactAddingRequest == requestID && requestEpoch == epoch && auth?.contentIdentity == identity && foreground
+            recentlyAddedContacts[result.contact.id] = (result.contact, ProcessInfo.processInfo.systemUptime + 30)
+            Task { [weak self] in
+                guard let self = self, self.foreground, self.phase == .ready,
+                      self.epoch == requestEpoch, self.auth?.contentIdentity == identity else { return }
+                await self.refreshContacts()
+            }
+            return contactAddingRequest == requestID && requestEpoch == epoch
+                && auth?.contentIdentity == identity && foreground
         } catch {
             guard contactAddingRequest == requestID, requestEpoch == epoch, auth?.contentIdentity == identity, foreground,
                   !(error is CancellationError), (error as? URLError)?.code != .cancelled else { return false }
@@ -745,6 +810,7 @@ import CryptoKit
         clearSearch()
         previousChats.removeAll(); jumpMessageID = nil; pendingContext = ""
         avatars.removeAll(); stickerImages.removeAll()
+        recentlyAddedContacts.removeAll()
         contacts = []; loadingContacts = false; contactsRequest = nil; contactsErrorMessage = nil
         cancelContactOpening()
         cancelContactAdding()
@@ -762,24 +828,85 @@ import CryptoKit
         guard id.range(of: "^-?[0-9]{1,16}$", options: .regularExpression) != nil else { throw APIError(status: 0, message: "会话标识无效。") }
         return "v1/chats/" + id
     }
-    private func refreshMessages() async throws {
-        guard phase == .ready, auth?.canChat == true, let selected = chat, !loadingMessages else { return }
-        let requestID = UUID()
+    func pollCurrentChat() async throws {
+        let recentFull = lastFullMessagesAt > 0 && ProcessInfo.processInfo.systemUptime - lastFullMessagesAt < 15
+        try await refreshMessages(latestOnly: recentFull)
+        guard let selected = chat, selected.isChannel, phase == .ready, auth?.canChat == true,
+              ProcessInfo.processInfo.systemUptime - lastCommunityAt >= 15 else { return }
+        let selection = chatSelection, requestEpoch = epoch, identity = auth?.contentIdentity
+        lastCommunityAt = ProcessInfo.processInfo.systemUptime
+        do {
+            _ = try await community(selected.id)
+        } catch {
+            // An uncertain role must never leave a previously writable channel
+            // composer enabled. A later poll can restore it after verification.
+            if requestEpoch == epoch, selection == chatSelection, identity == auth?.contentIdentity,
+               var current = chat, current.id == selected.id {
+                current.can_send = false
+                chat = current
+            }
+        }
+    }
+    private func refreshMessages(latestOnly: Bool = false) async throws {
+        guard phase == .ready, auth?.canChat == true, let selected = chat, !loadingMessages,
+              let identity = auth?.contentIdentity else { return }
+        let requestID = UUID(), requestEpoch = epoch, selection = chatSelection
+        var limit = latestOnly ? min(50, messageLimit) : messageLimit
         messagesRequest = requestID; loadingMessages = true
         defer { if messagesRequest == requestID { messagesRequest = nil; loadingMessages = false } }
         do {
-        let result: MessagesReply = try await authorized(try chatPath(selected.id) + "/messages?limit=\(messageLimit)")
-        guard chat?.id == selected.id, messagesRequest == requestID else { return }
-        // Replace the authoritative window so edits/deletions cannot linger in an old page.
-        messages = result.messages; hasMore = result.has_more && messageLimit < 200
-        let visible = visibleIDs.subtracting(sentReadIDs)
+        var result: MessagesReply = try await authorized(try chatPath(selected.id) + "/messages?limit=\(limit)")
+        guard chat?.id == selected.id, messagesRequest == requestID, requestEpoch == epoch,
+              selection == chatSelection, auth?.contentIdentity == identity else { return }
+        func validPage(_ page: MessagesReply, requestedLimit: Int) -> Bool {
+            let pageIDs = page.messages.compactMap { Int64($0.id) }
+            return page.messages.count <= requestedLimit && pageIDs.count == page.messages.count
+                && pageIDs.allSatisfy({ $0 > 0 })
+                && page.messages.allSatisfy({ $0.chat_id == selected.id })
+                && zip(pageIDs, pageIDs.dropFirst()).allSatisfy({ $0.0 < $0.1 })
+        }
+        guard validPage(result, requestedLimit: limit) else {
+            throw APIError(status: 0, message: "消息列表无法确认，请刷新后重试。")
+        }
+        var effectiveLatestOnly = latestOnly
+        if latestOnly, !messages.isEmpty, !result.messages.isEmpty,
+           Set(messages.map(\.id)).isDisjoint(with: Set(result.messages.map(\.id))) {
+            // More than one latest-page window may have arrived since the last
+            // poll. Widen to the largest server window even if the conversation
+            // had only loaded 50 rows, so an initial backlog is not skipped.
+            limit = 200
+            result = try await authorized(try chatPath(selected.id) + "/messages?limit=\(limit)")
+            guard chat?.id == selected.id, messagesRequest == requestID, requestEpoch == epoch,
+                  selection == chatSelection, auth?.contentIdentity == identity else { return }
+            guard validPage(result, requestedLimit: limit) else {
+                throw APIError(status: 0, message: "消息列表无法确认，请刷新后重试。")
+            }
+            messageLimit = limit
+            effectiveLatestOnly = false
+        }
+        if effectiveLatestOnly, !messages.isEmpty, let first = result.messages.first.flatMap({ Int64($0.id) }) {
+            // The latest page is authoritative for its range. Keep only older
+            // loaded rows; a later full refresh also catches older deletions.
+            let older = messages.filter { (Int64($0.id) ?? 0) < first }
+            messages = Array((older + result.messages).suffix(messageLimit))
+        } else {
+            messages = result.messages
+        }
+        if !effectiveLatestOnly || messageLimit == 50 || messages.isEmpty {
+            hasMore = result.has_more && messageLimit < 200
+        }
+        if !effectiveLatestOnly { lastFullMessagesAt = ProcessInfo.processInfo.systemUptime }
+        let currentIncoming = Set(messages.filter { !$0.outgoing }.map(\.id))
+        let visible = visibleIDs.intersection(currentIncoming).subtracting(sentReadIDs)
         if !visible.isEmpty {
             let _: OKReply = try await authorized(try chatPath(selected.id) + "/read", method: "POST", body: ["message_ids": Array(visible)])
-            guard chat?.id == selected.id, messagesRequest == requestID else { return }
+            guard chat?.id == selected.id, messagesRequest == requestID, requestEpoch == epoch,
+                  selection == chatSelection, auth?.contentIdentity == identity else { return }
             sentReadIDs.formUnion(visible)
         }
         } catch {
-            guard chat?.id == selected.id, messagesRequest == requestID else { throw CancellationError() }
+            guard chat?.id == selected.id, messagesRequest == requestID, requestEpoch == epoch,
+                  selection == chatSelection, auth?.contentIdentity == identity else { throw CancellationError() }
             throw error
         }
     }
@@ -791,8 +918,14 @@ import CryptoKit
         guard auth?.canUseCommunities == true, id.hasPrefix("-") else {
             throw APIError(status: 403, message: "此账号未开通群组或频道。")
         }
+        let selection = chatSelection
         let info: Community = try await authorized("v1/chats/info", method: "POST", body: ["chat_id": id])
         guard info.chat.id == id, info.is_group || info.is_channel else { throw CancellationError() }
+        if var selected = chat, selected.id == id, selection == chatSelection, selected.can_send != info.can_send {
+            selected.can_send = info.can_send
+            chat = selected
+        }
+        if chat?.id == id, selection == chatSelection { lastCommunityAt = ProcessInfo.processInfo.systemUptime }
         return info
     }
     func groupMembers(_ id: String, query: String) async throws -> [Contact] {
@@ -805,11 +938,18 @@ import CryptoKit
     func resolveLink(_ url: String) async throws -> TelegramDestination {
         try await authorized("v1/links/resolve", method: "POST", body: ["url": url])
     }
-    func joinCommunity(title: String, url: String? = nil, chatID: String? = nil) async throws -> TelegramDestination {
+    func joinCommunity(title: String, url: String? = nil, chatID: String? = nil,
+                       expectedChatID: String? = nil) async throws -> TelegramDestination {
         guard auth?.canUseCommunities == true, (url == nil) != (chatID == nil) else { throw CancellationError() }
         var body: [String: Any] = ["expected_title": title, "confirm": true]
         if let url = url { body["url"] = url }
         if let chatID = chatID { body["chat_id"] = chatID }
+        if let expectedChatID = expectedChatID {
+            guard url != nil, expectedChatID.range(of: "^-[1-9][0-9]{0,15}$", options: .regularExpression) != nil else {
+                throw CancellationError()
+            }
+            body["expected_chat_id"] = expectedChatID
+        }
         return try await authorized("v1/links/join", method: "POST", body: body)
     }
     func openDestination(_ result: TelegramDestination) throws {
@@ -948,6 +1088,15 @@ import CryptoKit
         }
         return await sendContent(text, isSticker: false, replyTo: replyTo, mentions: mentions)
     }
+    private func closeChannelComposer(_ error: Error, chatID: String, selection: UUID,
+                                      identity: ContentIdentity?) {
+        guard (error as? APIError)?.code == "READ_ONLY_CHANNEL", selection == chatSelection,
+              identity == auth?.contentIdentity, var selected = chat,
+              selected.id == chatID, selected.isChannel else { return }
+        selected.can_send = false
+        chat = selected
+        lastCommunityAt = 0
+    }
     private func sendContent(_ text: String, isSticker: Bool, replyTo: String?, mentions: [DraftMention]) async -> Bool {
         guard !busy, foreground, phase == .ready, auth?.canChat == true, let selected = chat, selected.canCompose else { return false }
         if let replyTo = replyTo, !validMessageID(replyTo) || !messages.contains(where: { $0.id == replyTo }) {
@@ -955,7 +1104,7 @@ import CryptoKit
         }
         let operation = startBusy(); defer { finishBusy(operation) }
         let requestEpoch = epoch
-        let selection = chatSelection
+        let selection = chatSelection, identity = auth?.contentIdentity
         let contextKey = (replyTo ?? "") + "|" + mentions.map { "\($0.userID):\($0.offset):\($0.length)" }.joined(separator: ",")
         if pendingText != text || pendingIsSticker != isSticker || pendingChatID != selected.id || pendingID == nil || pendingContext != contextKey {
             pendingContext = contextKey
@@ -988,7 +1137,13 @@ import CryptoKit
             }
             guard requestEpoch == epoch, foreground, token != nil, chat?.id == selected.id, selection == chatSelection else { return false }
             return true
-        } catch { if requestEpoch == epoch && selection == chatSelection { present(error) }; return false }
+        } catch {
+            if requestEpoch == epoch && selection == chatSelection {
+                closeChannelComposer(error, chatID: selected.id, selection: selection, identity: identity)
+                present(error)
+            }
+            return false
+        }
     }
     func sendAttachment(_ file: OutgoingAttachment, chatID: String, caption: String, replyTo: String?,
                         progress: @escaping (Double) -> Void) async throws {
@@ -1041,6 +1196,7 @@ import CryptoKit
             progress(1)
             await refreshCurrentChat()
         } catch {
+            closeChannelComposer(error, chatID: chatID, selection: selection, identity: identity)
             if !committing, epoch == current, auth?.contentIdentity == identity {
                 let original = current
                 Task { @MainActor [weak self] in
@@ -1105,6 +1261,7 @@ import CryptoKit
         clearContactContent()
         expiryTask?.cancel(); expiryTask = nil
         deadline = nil; auth = nil; chats = []; messages = []; chat = nil
+        lastFullMessagesAt = 0; lastCommunityAt = 0
         visibleIDs = []; sentReadIDs = []; pendingID = nil; pendingText = nil; pendingChatID = nil
         resumeChatID = nil; chatsRequest = nil; messagesRequest = nil
         loadingChats = false; loadingMessages = false; hasMore = false

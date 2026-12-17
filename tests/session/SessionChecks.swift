@@ -48,6 +48,9 @@ import Foundation
     static var heldChatAction: CheckedContinuation<Data, Error>?
     static var chatActions: [String] = []
     static var failChats = false
+    static var messagePages: [Int: Data] = [:]
+    static var channelCanSend = false
+    static var channelSendForbidden = false
     static var holdNextChats = false
     static var heldChats: CheckedContinuation<Data, Error>?
     static var holdNextMessages = false
@@ -62,6 +65,8 @@ import Foundation
     static var heldContactAdd: CheckedContinuation<Data, Error>?
     static var failContactAdd = false
     static var addedUsernames: [String] = []
+    static var memberAdds: [String] = []
+    static var mismatchMemberAdd = false
     static var sendRequestIDs: [String] = []
     static let stickerID = String(repeating: "s", count: 32)
     static var stickerPosts: [String] = []
@@ -95,6 +100,12 @@ import Foundation
     func sameOriginInstallURL(_ raw: String) -> URL? { nil }
     static func json(_ value: Any) -> Data { try! JSONSerialization.data(withJSONObject: value) }
     static var messages: Data { json(["messages":[["id":"101", "chat_id":"10", "text":"Isolated test message", "outgoing":false, "date":1]], "has_more":false]) }
+    static func page(_ ids: [Int]) -> Data {
+        json(["messages":ids.map { number -> [String: Any] in
+            ["id":String(number), "chat_id":"10", "text":"Message \(number)",
+             "outgoing":false, "date":Double(number)]
+        }, "has_more":false])
+    }
     static var chats: Data { json(["chats":[["id":"10", "title":"Isolated conversation", "last_message":chatDeleted ? "" : "Test", "unread_count":1, "is_pinned":chatPinned]]]) }
     static var sent: Data { json(["id":"102", "chat_id":"10", "text":"Test send", "outgoing":true, "date":2, "status":"sent"]) }
     static var authData: Data {
@@ -165,9 +176,21 @@ import Foundation
         } else if path == "v1/media" {
             precondition(method == "POST" && body?["message_id"] as? String == "103")
             data = Self.json(["offset":0, "size":3, "token":body?["variant"] as? String == "file" ? "swapped" : String(repeating:"p", count:32), "data":"AQID"])
+        } else if path == "v1/chats/info" {
+            precondition(method == "POST" && body?["chat_id"] as? String == "-10020")
+            data = Self.json(["chat":["id":"-10020", "title":"Channel", "last_message":"",
+                                      "unread_count":0, "is_channel":true, "can_send":Self.channelCanSend],
+                              "title":"Channel", "is_channel":true, "is_group":false,
+                              "is_member":true, "can_send":Self.channelCanSend, "can_join":false])
         } else if path == "v1/links/resolve" {
             precondition(method == "POST" && body?["url"] as? String == "https://t.me/club")
             data = Self.json(["chat":["id":"-500","title":"Club","last_message":"","unread_count":0,"is_group":true,"can_send":true]])
+        } else if path == "v1/links/join" {
+            precondition(method == "POST" && body?["url"] as? String == "https://t.me/club"
+                         && body?["expected_title"] as? String == "Club"
+                         && body?["expected_chat_id"] as? String == "-500"
+                         && body?["confirm"] as? Bool == true)
+            data = Self.json(["chat":["id":"-500","title":"Club","last_message":"","unread_count":0,"is_group":true]])
         } else if path == "v1/chats/members" {
             precondition(method == "POST" && body?["query"] as? String == "lin")
             data = Self.json(["members":[["id":"7","display_name":"林晓","username":"lin","status":"在线","online":true]]])
@@ -224,6 +247,13 @@ import Foundation
                 Self.holdNextContext = false
                 data = try await withCheckedThrowingContinuation { Self.heldContext = $0 }
             } else { data = Self.contextOverride ?? Self.context }
+        } else if path == "v1/contacts/member" {
+            precondition(method == "POST" && body?.count == 2
+                         && body?["chat_id"] as? String == "-500"
+                         && body?["user_id"] as? String == "7")
+            Self.memberAdds.append("7")
+            data = Self.json(["contact":["id":Self.mismatchMemberAdd ? "8" : "7",
+                                         "display_name":"群成员", "username":NSNull()]])
         } else if path == "v1/contacts" && method == "POST" {
             precondition((1...2).contains(body?.count ?? 0) && body?["username"] is String)
             Self.addedUsernames.append(body?["username"] as! String)
@@ -246,6 +276,9 @@ import Foundation
                 Self.holdNextContactOpen = false
                 data = try await withCheckedThrowingContinuation { Self.heldContactOpen = $0 }
             } else { data = Self.contactChat }
+        } else if path == "v1/chats/-10020/messages" && method == "POST" {
+            precondition(Self.channelSendForbidden)
+            throw APIError(status:403, message:"No posting permission", code:"READ_ONLY_CHANNEL")
         } else if path.hasSuffix("/messages") && method == "POST" {
             Self.sendRequestIDs.append(body?["request_id"] as? String ?? "")
             if let sticker = body?["sticker_id"] as? String {
@@ -257,10 +290,13 @@ import Foundation
                 data = try await withCheckedThrowingContinuation { Self.heldSend = $0 }
             } else { data = Self.sent }
         } else if path.contains("/messages?") {
+            let limit = Int(path.split(separator: "=").last ?? "") ?? 50
+            let page = path.hasPrefix("v1/chats/-10020/")
+                ? Self.json(["messages":[], "has_more":false]) : (Self.messagePages[limit] ?? Self.messages)
             if Self.holdNextMessages {
                 Self.holdNextMessages = false
                 data = try await withCheckedThrowingContinuation { Self.heldMessages = $0 }
-            } else { data = Self.messages }
+            } else { data = page }
         } else { data = Self.json(["ok":true]) }
         return try JSONDecoder().decode(T.self, from: data)
     }
@@ -279,6 +315,16 @@ import Foundation
         print("PASS " + label)
     }
     @MainActor static func main() async {
+        let channelPreview = try! JSONDecoder().decode(Chat.self, from: APIClient.json([
+            "id":"-10020", "title":"Channel", "last_message":"", "unread_count":0,
+            "is_channel":true, "can_send":false
+        ]))
+        let channelWithRights = try! JSONDecoder().decode(Chat.self, from: APIClient.json([
+            "id":"-10020", "title":"Channel", "last_message":"", "unread_count":0,
+            "is_channel":true, "can_send":true
+        ]))
+        check(!channelPreview.canCompose && channelWithRights.canCompose,
+              "channel composer stays closed until verified posting permission")
         let store = SessionStore()
         APIClient.state = "unassigned"
         store.foregroundChanged(true)
@@ -349,6 +395,11 @@ import Foundation
         check(invalidFile == nil, "media download rejects swapped references")
         let dest = try! await store.resolveLink("https://t.me/club")
         check(dest.chat?.isGroup == true && store.chat == nil, "resolving a group does not join it or move the conversation")
+        let joined = try! await store.joinCommunity(title:"Club",url:"https://t.me/club",expectedChatID:"-500")
+        check(joined.chat?.id == "-500" && store.chat == nil,
+              "public group confirmation submits the verified chat identity without navigating early")
+        let unsafeJoin = try? await store.joinCommunity(title:"Club",url:"https://t.me/club",expectedChatID:"other")
+        check(unsafeJoin == nil, "invalid public group identity is rejected before transport")
         if store.auth?.licenseKind == .exclusive {
             let list = try! await store.groupMembers("-500",query:"lin")
             check(list.first?.online == true && list.first?.status == "在线", "group members include permitted presence")
@@ -370,6 +421,72 @@ import Foundation
         let acceptedSticker = await store.sendSticker(chatID: "10", sticker: stickers[0])
         check(acceptedSticker && APIClient.stickerPosts == [APIClient.stickerID], "sticker submission uses a separate request field")
         check(store.messages[0].id == "101", "messages populate after successful load")
+
+        APIClient.messagePages[100] = APIClient.page(Array(1...100))
+        await store.loadMore()
+        check(store.messages.count == 100 && store.messages.first?.id == "1",
+              "loading earlier history retains a bounded 100-message window")
+        APIClient.messagePages[50] = APIClient.page(Array(51...101).filter { $0 != 90 })
+        try? await store.pollCurrentChat()
+        check(store.messages.count == 100 && store.messages.last?.id == "101"
+              && !store.messages.contains(where: { $0.id == "90" }),
+              "fast latest-page poll merges a new arrival and removes a deleted overlapping message")
+        APIClient.messagePages[100] = APIClient.page(Array(1...101).filter { $0 != 20 && $0 != 90 })
+        check(store.messages.contains(where: { $0.id == "20" }),
+              "older loaded history remains visible until the scheduled full check")
+        await store.refreshCurrentChat()
+        check(!store.messages.contains(where: { $0.id == "20" }) && store.messages.last?.id == "101",
+              "full authoritative refresh removes an older deletion without losing the latest message")
+        APIClient.messagePages[50] = APIClient.page(Array(102...151))
+        APIClient.messagePages[200] = APIClient.page(Array(52...151))
+        let messageRequestsBeforeGap = APIClient.paths.count
+        try? await store.pollCurrentChat()
+        check(store.messages.count == 100 && store.messages.first?.id == "52" && store.messages.last?.id == "151"
+              && APIClient.paths.dropFirst(messageRequestsBeforeGap).contains("v1/chats/10/messages?limit=200"),
+              "a disjoint latest page immediately fetches the full window instead of losing middle messages")
+        APIClient.messagePages[50] = APIClient.page(Array(1...50))
+        store.back(); store.open(chat)
+        await eventually("new initial 50-message window") {
+            !store.loadingMessages && store.messages.count == 50 && store.messages.first?.id == "1"
+        }
+        APIClient.messagePages[50] = APIClient.page(ray(51...100))
+        APIClient.messagePages[200] = APIClient.page(Array(1...100))
+        let initialGapRequests = APIClient.paths.count
+        try? await store.pollCurrentChat()
+        check(store.messages.count == 100 && store.messages.first?.id == "1" && store.messages.last?.id == "100"
+              && APIClient.paths.dropFirst(initialGapRequests).contains("v1/chats/10/messages?limit=200"),
+              "a disjoint initial 50-message page expands to 200 and preserves the middle backlog")
+        APIClient.messagePages = [:]
+        store.open(chat)
+        await eventually("original conversation after backlog tests") {
+            !store.loadingMessages && store.messages.first?.id == "101"
+        }
+
+        let channel = try! JSONDecoder().decode(Chat.self, from: APIClient.json([
+            "id":"-10020", "title":"Channel", "last_message":"", "unread_count":0,
+            "is_channel":true, "can_send":true
+        ]))
+        store.open(channel)
+        check(store.chat?.canCompose == false, "channel list preview cannot grant posting without a fresh role check")
+        await eventually("channel initial history") {
+            APIClient.paths.contains("v1/chats/-10020/messages?limit=50") && !store.loadingMessages
+        }
+        APIClient.channelCanSend = true
+        _ = try! await store.community(channel.id)
+        check(store.chat?.canCompose == true, "verified channel administrator can compose")
+        APIClient.channelSendForbidden = true
+        let deniedChannelSend = await store.send("channel post")
+        check(!deniedChannelSend && store.chat?.canCompose == false,
+              "revoked channel posting right closes the composer immediately")
+        APIClient.channelSendForbidden = false
+        try? await store.pollCurrentChat()
+        check(store.chat?.canCompose == true,
+              "next channel status check restores posting only after explicit permission proof")
+        APIClient.channelCanSend = false
+        _ = try! await store.community(channel.id)
+        check(store.chat?.canCompose == false, "channel detail revocation closes composer")
+        store.back(); store.open(chat)
+        await eventually("original conversation restored") { !store.loadingMessages && store.messages.first?.id == "101" }
 
         APIClient.holdNextMessages = true
         let staleError = Task { await store.refreshCurrentChat() }
@@ -565,10 +682,31 @@ import Foundation
         let invalidAddCount = APIClient.paths.count
         let invalidAdd = await store.addContact("bad/name")
         check(!invalidAdd && APIClient.paths.count == invalidAddCount, "invalid username never reaches contact API")
+        APIClient.holdNextContacts = true
+        let quickAdd = await store.addContact("fresh_user", expectedUserID: "8")
+        await eventually("post-add contact refresh held") { APIClient.heldContacts != nil }
+        check(quickAdd && !store.addingContact && store.contacts.contains(where: { $0.id == "8" }),
+              "confirmed contact addition returns before the slower list refresh")
+        APIClient.heldContacts?.resume(returning: APIClient.contacts); APIClient.heldContacts = nil
+        await eventually("post-add contact refresh finished") { !store.loadingContacts }
+        check(store.contacts.contains(where: { $0.id == "8" }),
+              "stale contact list response cannot erase a newly confirmed friend")
         let previousSends = APIClient.sendRequestIDs.count
         let added = await store.addContact(" @test_contact ")
         check(added && APIClient.addedUsernames.last == "test_contact" && !store.contacts.isEmpty && APIClient.sendRequestIDs.count == previousSends,
-              "explicit username addition refreshes contacts without sending messages")
+              "explicit username addition shows the confirmed contact without sending messages")
+        let memberAdded = await store.addMemberContact(chatID: "-500", userID: "7")
+        check(memberAdded && APIClient.memberAdds == ["7"],
+              "group member addition pins the selected chat and user without requiring a public username")
+        let beforeInvalidMember = APIClient.paths.count
+        let invalidMember = await store.addMemberContact(chatID: "500", userID: "7")
+        check(!invalidMember && APIClient.paths.count == beforeInvalidMember,
+              "invalid group identity is rejected before transport")
+        APIClient.mismatchMemberAdd = true
+        let mismatchedMember = await store.addMemberContact(chatID: "-500", userID: "7")
+        check(!mismatchedMember && store.contactsErrorMessage != nil,
+              "group member addition rejects a different user returned by the server")
+        APIClient.mismatchMemberAdd = false
         APIClient.failContactAdd = true
         let failedAdd = await store.addContact("test_contact")
         check(!failedAdd && !store.addingContact && store.contactsErrorMessage != nil, "contact addition failure supports explicit retry")
@@ -737,7 +875,7 @@ import Foundation
         let changedScopeAccepted = await changedScopeRenewal.value
         check(!changedScopeAccepted && store.auth?.content_scope == "replacement-renewal-scope" && store.chat == nil && store.messages.isEmpty,
               "scope change rejects delayed renewal and clears prior private data")
-        APIClient.renewReplyScope = "unexpected-renewal-scope"
+        APIClient.renewRplyScope = "unexpected-renewal-scope"
         let malformedRenewal = await store.renewLicense("invalid-renewal-response")
         check(!malformedRenewal && store.phase == .signedOut && store.auth == nil && TokenVault.value == nil,
               "renewal changing scope fails closed and clears credentials")
