@@ -320,8 +320,8 @@ struct ChatListScreen: View {
         Task {
             guard viewIsActive, lifecycle == viewLifecycle, scenePhase == .active,
                   identity != nil, identity == store.auth?.contentIdentity else { return }
-            if let pinned = pinned { await store.setPinned(chat, pinned: pinned) }
-            else { await store.deleteChatMessages(chat) }
+            if let pinned = pinned { _ = await store.setPinned(chat, pinned: pinned) }
+            else { _ = await store.deleteChatMessages(chat) }
         }
     }
     @ViewBuilder private var emptyState: some View {
@@ -2965,7 +2965,7 @@ private final class ComposerMicrophone: ObservableObject {
         clear()
         do {
             let audio = AVAudioSession.sharedInstance()
-            try audio.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetooth])
+            try audio.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetoothHFP])
             try audio.setActive(true)
             ownsAudio = true
             let copy = try ComposerTemporaryFile(filename: "voice.m4a")
@@ -3206,8 +3206,8 @@ private struct AttachmentComposer: View {
                         else { close() }
                     }
                 }
-                if source != .voice && selection != nil && !attempted {
-                    ToolbarItem(placement: .navigationBarTrailing) {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    if source != .voice && selection != nil && !attempted {
                         Button(source == .camera ? "重拍" : "重新选择") { choose() }
                             .disabled(reading || requestingAccess)
                     }

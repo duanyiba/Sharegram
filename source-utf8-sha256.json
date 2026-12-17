@@ -30,7 +30,7 @@
   "BridgeChat/Assets.xcassets/emoji-1f970.imageset/Contents.json": "9842d5fada1b66df8f4fe5c68e0c82faea8e2ed405f702114e07eb87aeec6de8",
   "BridgeChat/Assets.xcassets/emoji-1f97a.imageset/Contents.json": "39e9ed6fdd3231502f32cf5bb3e8ba7a68b46fa3a856692e23b3b502a7a95650",
   "BridgeChat/Assets.xcassets/emoji-2764.imageset/Contents.json": "b1c372b6a94bd6b5669199f3cfd0593835064c34cc46c8105a239c01d46d98c3",
-  "BridgeChat/BridgeChatApp.swift": "62cb7506c76357743d8c61bfc621b9bd6ff9d12e5545681e9e6d3087d9fbb60d",
+  "BridgeChat/BridgeChatApp.swift": "736856cf7fadb676c4233a4ab01cc869194d4ad48d4cbe3786f46be8c44b37bd",
   "BridgeChat/Info.plist": "005a04048486c00b2bf7e98c998a1565732b88496f6f18496c65baad78721fc9",
   "BridgeChat/SessionStore.swift": "5039f98c7bab540242236016e0ab35e27f1e808fb8c04e76f6d718c26f0a344b",
   "BridgeChat/TokenVault.swift": "b46f86c9fcacf575b8d4bc661263d17a9df2ecf9e1ee11c5afa62b5b119c5900",
