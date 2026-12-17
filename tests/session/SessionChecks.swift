@@ -17,6 +17,10 @@ import Foundation
     static var account: String? = nil
     static var telegramHandle: String? = nil
     static var activationUsernames: [String] = []
+    static var activationKeys: [String] = []
+    static var pendingUsername: String? = nil
+    static var failActivationAfterBinding = false
+    static var failUsernameAfterSetting = false
     static var reservedAccount: String? = nil
     static var includePolicy = true
     static var licenseKind = "exclusive"
@@ -101,12 +105,13 @@ import Foundation
                      "user":["id":"isolated-user", "username":"tester", "account_id":account.map { $0 as Any } ?? NSNull(), "license_expires_at":expiry,
                              "reserved_account_id":reservedAccount.map { $0 as Any } ?? NSNull()]]
         if includePolicy {
-            let active = account != nil && state != "policy_pending"
+            let active = account != nil && state == "ready"
             value["license_kind"] = active ? licenseKind as Any : NSNull()
             value["content_policy"] = active ? contentPolicy as Any : NSNull()
             value["content_scope"] = active ? contentScope as Any : NSNull()
         }
         if let handle = telegramHandle, account != nil { value["telegram_username"] = handle }
+        if let pending = pendingUsername, state == "username_required" { value["suggested_username"] = pending }
         return json(value)
     }
     func request<T: Decodable>(_ path: String, method: String = "GET", body: [String: Any]? = nil, token: String? = nil) async throws -> T {
@@ -118,12 +123,29 @@ import Foundation
         } else if path == "v1/users/login" || path == "v1/auth" {
             data = Self.authData
         } else if path == "v1/licenses/activate" {
-            Self.activationUsernames.append(body?["telegram_username"] as? String ?? "")
-            if body?["key"] as? String == "no-free-account" {
+            precondition(method == "POST" && body?.count == 1 && body?["key"] is String)
+            let key = body!["key"] as! String
+            Self.activationKeys.append(key)
+            if key == "no-free-account" {
                 throw APIError(status: 409, message: "unavailable", code: "NO_ACCOUNT_AVAILABLE")
             }
-            Self.account = Self.reservedAccount ?? "test-account"; Self.state = "ready"
+            Self.account = Self.reservedAccount ?? "test-account"; Self.state = "username_required"
+            Self.pendingUsername = nil
+            if Self.failActivationAfterBinding {
+                Self.failActivationAfterBinding = false
+                throw URLError(.networkConnectionLost)
+            }
+            data = Self.authData
+        } else if path == "v1/licenses/username" {
+            precondition(method == "POST" && body?.count == 1 && body?["telegram_username"] is String)
+            Self.activationUsernames.append(body!["telegram_username"] as! String)
+            Self.state = "ready"
             Self.telegramHandle = body?["telegram_username"] as? String
+            Self.pendingUsername = nil
+            if Self.failUsernameAfterSetting {
+                Self.failUsernameAfterSetting = false
+                throw URLError(.networkConnectionLost)
+            }
             data = Self.authData
         } else if path == "v1/uploads/chunk" {
             precondition(method == "POST" && body?["chat_id"] as? String == "10")
@@ -264,15 +286,44 @@ import Foundation
         await store.refreshContacts()
         check(store.phase == .waiting && store.auth?.canActivate == true && !APIClient.paths.contains("v1/chats"), "unbound login is authenticated without requesting chats")
         check(!APIClient.paths.contains("v1/contacts"), "unbound login cannot fetch contacts")
-        let failure = await store.activate("no-free-account")
-        check(failure?.contains("暂无可用的已授权账号") == true && store.errorMessage == nil && store.contactsErrorMessage == nil && store.auth?.canActivate == true, "activation failure returned to settings only")
+        let noAccount = await store.activate("no-free-account")
+        check(noAccount?.contains("暂无可用的已授权账号") == true && store.errorMessage == nil &&
+              store.contactsErrorMessage == nil && store.auth?.canActivate == true,
+              "account availability failure is returned to settings before username input")
+        check(APIClient.activationUsernames.isEmpty, "no account does not submit a Telegram username or consume a card")
         let blocked = try? await store.profile(.contact("7"))
         check(blocked == nil && !APIClient.paths.contains("v1/profile"), "profile is not requested before activation")
+        APIClient.failActivationAfterBinding = true
+        let recoveredActivation = await store.activate("isolated-license")
+        check(recoveredActivation == nil && APIClient.paths.last == "v1/auth",
+              "lost activation response recovers committed card from authoritative status")
+        check(APIClient.activationKeys.last == "isolated-license" && store.auth?.needsTelegramUsername == true &&
+              store.auth?.licenseExpiry != nil && store.chats.isEmpty,
+              "available account is assigned and timed before the username prompt, while content stays closed")
+        let blockedPendingCount = APIClient.paths.count
+        await store.refreshChats(); await store.refreshContacts()
+        let blockedPendingProfile = try? await store.profile(.contact("7"))
+        check(blockedPendingProfile == nil && APIClient.paths.count == blockedPendingCount,
+              "username-required account cannot load chats, contacts or profiles")
+        APIClient.pendingUsername = "bridgegram_user"
+        await store.refreshStatus()
+        check(store.auth?.suggested_username == "bridgegram_user" && store.auth?.waitingTitle == "设置 Telegram 用户名",
+              "foreground status restores the pending username setup")
+        let pendingAgain: AuthReply = try! JSONDecoder().decode(AuthReply.self, from: APIClient.authData)
+        check(pendingAgain.needsTelegramUsername && !pendingAgain.canChat,
+              "login and foreground status can recover the username-required step")
         let beforeInvalid = APIClient.activationUsernames.count
-        let invalidHandle = await store.activate("isolated-license", telegramUsername: "a")
-        check(invalidHandle != nil && APIClient.activationUsernames.count == beforeInvalid && store.auth?.canActivate == true,
-              "invalid Telegram handle is rejected before consuming a card")
-        await store.activate("isolated-license", telegramUsername: "@bridgegram_user")
+        let invalidHandle = await store.setTelegramUsername("a")
+        check(invalidHandle != nil && APIClient.activationUsernames.count == beforeInvalid && store.auth?.needsTelegramUsername == true,
+              "invalid Telegram handle is rejected while the assigned account remains blocked")
+        let wrongPending = await store.setTelegramUsername("@another_name")
+        check(wrongPending?.contains("bridgegram_user") == true && APIClient.activationUsernames.count == beforeInvalid,
+              "uncertain Telegram username must be retried with the original name")
+        APIClient.failUsernameAfterSetting = true
+        let beforeUsernameRecovery = APIClient.paths.count
+        let recoveredUsername = await store.setTelegramUsername("@bridgegram_user")
+        check(recoveredUsername == nil && APIClient.paths.dropFirst(beforeUsernameRecovery).contains("v1/auth"),
+              "lost username response reconciles ready state before asking for another retry")
         check(APIClient.activationUsernames.last == "bridgegram_user" && store.auth?.telegram_username == "bridgegram_user",
               "activation sets and displays the validated Telegram handle")
         check(store.auth?.expires_at != nil && store.auth?.user?.license_expires_at != nil, "binding exposes expiry and opens real service")
@@ -573,6 +624,9 @@ import Foundation
               "expired exclusive ownership permits renewal without content access")
         APIClient.licenseKind = "exclusive"; APIClient.contentPolicy = "telegram_full"; APIClient.contentScope = "renewed-exclusive"
         await store.activate("renewal-license")
+        check(store.phase == .waiting && store.auth?.needsTelegramUsername == true,
+              "reactivated exclusive account waits for a Telegram username")
+        await store.setTelegramUsername("@renewed_owner")
         check(store.phase == .ready && store.auth?.licenseKind == .exclusive, "renewal establishes a newly verified content scope")
         APIClient.licenseKind = "timed"; APIClient.contentPolicy = "explicit_contacts_v1"; APIClient.contentScope = "renewal-scope"
         APIClient.fixedExpiry = Date().timeIntervalSince1970 + 120

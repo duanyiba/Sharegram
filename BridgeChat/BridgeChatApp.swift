@@ -1689,6 +1689,7 @@ private struct ComposerTextView: UIViewRepresentable {
 
 struct AccountScreen: View {
     @State private var activationFailure: String?
+    @State private var usernameSetupFailure = false
     @State private var activationAttempt = UUID()
     @State private var confirmUsername = false
     @State private var telegramUsernameInput = ""
@@ -1740,8 +1741,8 @@ struct AccountScreen: View {
                     Text(store.auth?.contentDescription ?? "").font(.footnote).foregroundColor(.secondary)
                 }
                 if store.auth?.hasReservedAccount == true {
-                    settingsValue("专属账号归属", symbol: "person.crop.circle.badge.checkmark", value: "已保留")
-                    Text("到期后保留专属账号归属，绑定有效卡密可恢复使用；管理员显式转换账号成功后可解除该归属。")
+                    settingsValue("专属账号归属", symbol: "person.crop.circle.badge.checkmark", value: "归你使用")
+                    Text("到期后账号仍归你，绑定有效卡密可继续使用；管理员转换账号后归属会解除。")
                         .font(.footnote).foregroundColor(.secondary)
                 }
             }
@@ -1766,9 +1767,18 @@ struct AccountScreen: View {
                 } header: { Text("时长卡续期") }
                   footer: { Text("仅限有效期内续期。到期将退出并清除本机数据；服务器将清理此 Telegram 账号可见的聊天与联系人。清理未完成时账号保持停用。") }
             }
-            if store.auth?.canActivate == true {
+            if store.auth?.needsTelegramUsername == true {
                 Section {
-                    Text(store.auth?.hasReservedAccount == true ? "绑定有效卡密，恢复保留账号的使用权。" : "绑定管理员提供的卡密后，按卡类型开通使用权限。")
+                    Text("卡密已激活，账号已分配并开始计时。完成 Telegram 公开用户名设置后，聊天与好友才会同步。")
+                        .font(.subheadline).foregroundColor(.secondary)
+                    Button("设置 Telegram 用户名") { openUsernameSheet() }
+                        .frame(maxWidth: .infinity, minHeight: 40)
+                        .disabled(store.busy)
+                        .accessibilityIdentifier("settings.setTelegramUsername")
+                } header: { Text("完成账号设置") }
+            } else if store.auth?.canActivate == true {
+                Section {
+                    Text(store.auth?.hasReservedAccount == true ? "绑定有效卡密，继续使用你原有的专属账号。" : "绑定管理员提供的卡密后，按卡类型开通使用权限。")
                         .font(.subheadline).foregroundColor(.secondary)
                     SecureField("输入卡密", text: $key).textInputAutocapitalization(.never).disableAutocorrection(true)
                         .focused($keyFocused).submitLabel(.go).onSubmit(activate).frame(minHeight: 44)
@@ -1776,11 +1786,11 @@ struct AccountScreen: View {
                     Button(action: activate) {
                         HStack(spacing: 8) {
                             if store.busy { ProgressView() }
-                            Text("绑定并开通聊天")
+                            Text(store.busy ? "正在检查账号…" : "检查卡密并激活")
                         }.frame(maxWidth: .infinity, minHeight: 40)
                     }.disabled(key.isEmpty || store.busy).accessibilityIdentifier("settings.activate")
                 } header: { Text("绑定卡密") }
-                  footer: { Text("绑定成功后开始计时。时长卡到期会退出并清除本机数据；服务器将清理此 Telegram 账号可见的聊天与联系人。") }
+                  footer: { Text("系统先检查可用账号。分配成功后立即激活卡密并开始计时，再设置 Telegram 用户名；设置完成前不会同步聊天。") }
             } else if store.auth?.canChat != true {
                 Section {
                     Label(store.auth?.waitingTitle ?? "正在确认账号状态", systemImage: "hourglass").font(.headline)
@@ -1790,7 +1800,7 @@ struct AccountScreen: View {
                 } header: { Text("服务状态") }
             }
             Section {
-                settingsValue("当前版本", symbol: "app.badge", value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.10.1")
+                settingsValue("当前版本", symbol: "app.badge", value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.10.3")
                 Button {
                     checkingUpdate = true
                     Task { await store.checkUpdate(); checkingUpdate = false }
@@ -1821,7 +1831,7 @@ struct AccountScreen: View {
             }
         }
         .listStyle(.insetGrouped).dismissKeyboardOnScroll().navigationTitle("设置").navigationBarTitleDisplayMode(.large)
-        .alert("激活失败", isPresented: Binding(get: { activationFailure != nil }, set: { if !$0 { activationFailure = nil } })) {
+        .alert(usernameSetupFailure ? "用户名设置失败" : "激活失败", isPresented: Binding(get: { activationFailure != nil }, set: { if !$0 { activationFailure = nil } })) {
             Button("知道了", role: .cancel) { activationFailure = nil }
         } message: { Text(activationFailure ?? "") }
         .sheet(isPresented: $confirmUsername) {
@@ -1830,9 +1840,14 @@ struct AccountScreen: View {
                     Section {
                         TextField("例如 bridgegram_user", text: $telegramUsernameInput)
                             .textInputAutocapitalization(.never).disableAutocorrection(true)
+                            .disabled(store.auth?.suggested_username != nil)
                             .accessibilityIdentifier("settings.telegramUsernameInput")
                     } footer: {
-                        Text("请输入当前 Telegram 账号要使用的 @username。系统会验证是否可用，设置成功后才激活卡密。")
+                        if store.auth?.suggested_username != nil {
+                            Text("上次用户名修改结果尚未确认，请用原用户名重试。")
+                        } else {
+                            Text("卡密已激活并开始计时。设置 @username 成功后才会同步聊天；取消后可从设置继续。")
+                        }
                     }
                 }
                 .navigationTitle("设置 Telegram 用户名")
@@ -1841,11 +1856,12 @@ struct AccountScreen: View {
                         Button("取消") { telegramUsernameInput = ""; confirmUsername = false }
                     }
                     ToolbarItem(placement: .confirmationAction) {
-                        Button("验证并激活") { confirmUsername = false; submitActivation() }
-                            .disabled(!validTelegramUsername)
+                        Button("保存用户名") { submitTelegramUsername() }
+                            .disabled(!validTelegramUsername || store.busy || store.auth?.needsTelegramUsername != true)
                     }
                 }
             }
+            .interactiveDismissDisabled()
         }
         .alert("打开签名安装页面？", isPresented: $confirmInstall) {
             Button("取消", role: .cancel) { pendingInstallURL = nil }
@@ -1864,25 +1880,44 @@ struct AccountScreen: View {
         .onChange(of: scenePhase) { if $0 != .active { clearPrivateInput() } }
     }
     private func activate() {
-        guard store.auth?.canActivate == true, !key.isEmpty, !store.busy else { return }
-        telegramUsernameInput = ""
+        guard store.auth?.canActivate == true, !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !store.busy else { return }
+        let submittedKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        keyFocused = false
+        let attempt = UUID()
+        activationAttempt = attempt; activationFailure = nil; usernameSetupFailure = false
+        Task {
+            let failure = await store.activate(submittedKey)
+            guard attempt == activationAttempt, scenePhase == .active else { return }
+            if store.auth?.needsTelegramUsername == true {
+                key = ""; openUsernameSheet()
+            } else if store.auth?.canChat == true {
+                key = ""
+            } else if store.auth?.canActivate == true {
+                activationFailure = failure
+            }
+        }
+    }
+    private func openUsernameSheet() {
+        guard store.auth?.needsTelegramUsername == true, !store.busy else { return }
+        telegramUsernameInput = store.auth?.suggested_username ?? ""
         confirmUsername = true
     }
-    private func submitActivation() {
-        guard store.auth?.canActivate == true, !key.isEmpty, !store.busy else { return }
+    private func submitTelegramUsername() {
+        guard store.auth?.needsTelegramUsername == true, !store.busy else { return }
         let submittedUsername = telegramUsernameInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        telegramUsernameInput = ""
         guard !submittedUsername.isEmpty else {
+            usernameSetupFailure = true
             activationFailure = "请输入 Telegram 公开用户名。"
             return
         }
-        let submittedKey = key; key = ""; keyFocused = false
+        telegramUsernameInput = ""; confirmUsername = false
         let attempt = UUID()
-        activationAttempt = attempt; activationFailure = nil
+        activationAttempt = attempt; activationFailure = nil; usernameSetupFailure = true
         Task {
             guard attempt == activationAttempt else { return }
-            let failure = await store.activate(submittedKey, telegramUsername: submittedUsername)
-            if attempt == activationAttempt && scenePhase == .active && store.auth?.canActivate == true {
+            let failure = await store.setTelegramUsername(submittedUsername)
+            if attempt == activationAttempt && scenePhase == .active && store.auth?.needsTelegramUsername == true {
                 activationFailure = failure
             }
         }
@@ -1898,7 +1933,7 @@ struct AccountScreen: View {
         return total >= 86_400 ? "\(total / 86_400) 天 " + time : time
     }
     private func clearPrivateInput() {
-        activationAttempt = UUID(); activationFailure = nil
+        activationAttempt = UUID(); activationFailure = nil; usernameSetupFailure = false
         key = ""; keyFocused = false; renewalKey = ""; renewalFocused = false
         telegramUsernameInput = ""; confirmUsername = false
         store.cancelLicenseRenewal()

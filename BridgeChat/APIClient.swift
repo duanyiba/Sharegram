@@ -60,11 +60,13 @@ struct AuthReply: Decodable {
     let content_policy: String?
     let content_scope: String?
     let telegram_username: String?
+    let suggested_username: String?
     let hasContentContract: Bool
 
     private enum CodingKeys: String, CodingKey {
         case token, state, mode, detail, user, server_time, expires_at
         case license_kind, content_policy, content_scope, telegram_username
+        case suggested_username
     }
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
@@ -85,6 +87,7 @@ struct AuthReply: Decodable {
         let kind = field(.license_kind), policy = field(.content_policy), scope = field(.content_scope)
         license_kind = kind.0; content_policy = policy.0; content_scope = scope.0
         telegram_username = try values.decodeIfPresent(String.self, forKey: .telegram_username)
+        suggested_username = try values.decodeIfPresent(String.self, forKey: .suggested_username)
         hasContentContract = kind.1 && policy.1 && scope.1
     }
 
@@ -117,6 +120,9 @@ struct AuthReply: Decodable {
     }
 
     var canChat: Bool { contentIdentity != nil }
+    var needsTelegramUsername: Bool {
+        mode == "telegram" && state == "username_required" && user?.account_id != nil && licenseExpiry != nil
+    }
     var canUseCommunities: Bool {
         canChat && (licenseKind == .exclusive ||
                     (licenseKind == .timed && content_policy == "since_activation_all_v1"))
@@ -133,7 +139,8 @@ struct AuthReply: Decodable {
     }
     var waitingTitle: String {
         if mode != "telegram" || state == "unconfigured" { return "等待服务器配置" }
-        if canActivate { return hasReservedAccount ? "专属账号已保留" : "激活使用权限" }
+        if needsTelegramUsername { return "设置 Telegram 用户名" }
+        if canActivate { return hasReservedAccount ? "专属账号待续期" : "激活使用权限" }
         if state == "policy_pending" { return "正在准备数据范围" }
         if !hasContentContract || (state == "ready" && !canChat) { return "等待账号确认" }
         return "等待账号就绪"
@@ -142,7 +149,8 @@ struct AuthReply: Decodable {
         if mode != "telegram" || state == "unconfigured" {
             return "服务器尚未启用真实 Telegram 服务，请等待管理员完成后台配置后刷新。"
         }
-        if canActivate { return hasReservedAccount ? "专属账号归属仍为你保留，请在设置中绑定有效卡密恢复使用。" : "请在设置中绑定卡密，开通后按卡类型使用相应的数据范围。" }
+        if needsTelegramUsername { return "账号已分配，卡密已激活并开始计时。请在设置中完成 Telegram 公开用户名，确认后即可同步消息。" }
+        if canActivate { return hasReservedAccount ? "你的专属账号归属仍有效，请在设置中绑定新卡密继续使用。" : "请在设置中绑定卡密，开通后按卡类型使用相应的数据范围。" }
         if state == "policy_pending" { return "服务器正在准备当前卡密的数据范围，完成后即可使用，请稍后刷新。" }
         if !hasContentContract || (state == "ready" && !canChat) { return "服务器尚未确认当前卡密的数据范围，请联系管理员更新服务后刷新。" }
         return detail ?? "账号尚未准备完成，请等待管理员处理后刷新。"

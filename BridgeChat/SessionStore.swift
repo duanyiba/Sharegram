@@ -172,30 +172,79 @@ import CryptoKit
         } catch { if requestEpoch == epoch { present(error) } }
     }
 
-    @discardableResult func activate(_ key: String, telegramUsername: String = "") async -> String? {
+    @discardableResult func activate(_ key: String) async -> String? {
         guard foreground, !busy, auth?.canActivate == true else { return nil }
-        var handle = telegramUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+        let submittedKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !submittedKey.isEmpty else { return "请输入卡密。" }
+        let operation = startBusy(); errorMessage = nil
+        defer { finishBusy(operation) }
+        let requestEpoch = epoch
+        do {
+            let reply: AuthReply = try await authorized("v1/licenses/activate", method: "POST", body: ["key": submittedKey])
+            guard reply.needsTelegramUsername || reply.canChat else {
+                return "账号分配结果无法确认，请刷新账号状态后重试。"
+            }
+            applyAuth(reply); errorMessage = nil
+            if phase == .ready { await refreshChats() }
+            return nil
+        } catch {
+            guard requestEpoch == epoch, foreground,
+                  !(error is CancellationError), (error as? URLError)?.code != .cancelled else { return nil }
+            if auth?.needsTelegramUsername == true || auth?.canChat == true { return nil }
+            if (error as? APIError)?.code == "NO_ACCOUNT_AVAILABLE" {
+                return "暂无可用的已授权账号，卡密未消耗。请稍后重试或联系管理员。"
+            }
+            if error is URLError {
+                // The server may have committed the card before the response was lost.
+                // Reconcile with authoritative state before offering another activation.
+                if let status: AuthReply = try? await authorized("v1/auth") {
+                    guard requestEpoch == epoch, foreground else { return nil }
+                    applyAuth(status)
+                    if status.canChat { await refreshChats(); return nil }
+                    if status.needsTelegramUsername { return nil }
+                }
+                if auth?.needsTelegramUsername == true || auth?.canChat == true { return nil }
+                return "暂时无法确认激活结果，请刷新账号状态后再操作。"
+            }
+            return error.localizedDescription
+        }
+    }
+
+    @discardableResult func setTelegramUsername(_ input: String) async -> String? {
+        guard foreground, !busy, auth?.needsTelegramUsername == true else { return nil }
+        var handle = input.trimmingCharacters(in: .whitespacesAndNewlines)
         if handle.hasPrefix("@") { handle.removeFirst() }
-        if !handle.isEmpty && handle.range(of: "^[A-Za-z][A-Za-z0-9_]{4,31}$", options: .regularExpression) == nil {
+        guard handle.range(of: "^[A-Za-z][A-Za-z0-9_]{4,31}$", options: .regularExpression) != nil else {
             return "Telegram 公开用户名须为 5–32 位，以英文字母开头，只能包含英文字母、数字和下划线。"
+        }
+        if let pending = auth?.suggested_username, pending.caseInsensitiveCompare(handle) != .orderedSame {
+            return "请使用上次提交的 @\(pending) 重试；Telegram 正在确认该用户名。"
         }
         let operation = startBusy(); errorMessage = nil
         defer { finishBusy(operation) }
         let requestEpoch = epoch
         do {
-            let reply: AuthReply = try await authorized("v1/licenses/activate", method: "POST", body: [
-                "key": key.trimmingCharacters(in: .whitespacesAndNewlines), "telegram_username": handle
+            let reply: AuthReply = try await authorized("v1/licenses/username", method: "POST", body: [
+                "telegram_username": handle
             ])
+            guard reply.canChat else { return "Telegram 用户名尚未确认，请刷新状态后用同一用户名重试。" }
             applyAuth(reply); errorMessage = nil
             if phase == .ready { await refreshChats() }
             return nil
         } catch {
-            guard requestEpoch == epoch, foreground, auth?.canActivate == true,
+            guard requestEpoch == epoch, foreground, auth?.needsTelegramUsername == true,
                   !(error is CancellationError), (error as? URLError)?.code != .cancelled else { return nil }
-            if (error as? APIError)?.code == "NO_ACCOUNT_AVAILABLE" {
-                return "暂无可用的已授权账号，卡密未消耗。请稍后重试或联系管理员。"
+            if error is URLError {
+                if let status: AuthReply = try? await authorized("v1/auth") {
+                    guard requestEpoch == epoch, foreground else { return nil }
+                    applyAuth(status)
+                    if status.canChat { await refreshChats(); return nil }
+                    if let pending = status.suggested_username {
+                        return "用户名设置结果尚未确认，请用 @\(pending) 重试。"
+                    }
+                }
+                return "用户名设置结果暂时无法确认，请刷新状态后重试。"
             }
-            if error is URLError { return "暂时无法确认激活结果，请检查网络并刷新账号状态。" }
             return error.localizedDescription
         }
     }

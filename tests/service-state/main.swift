@@ -32,6 +32,16 @@ check(!noAccount.canChat && !noAccount.canActivate, "ready without current use r
 let unassignedPayload = payload(mode: "telegram", state: "unassigned", assigned: false)
 let unassigned = try decode(unassignedPayload)
 check(!unassigned.canChat && unassigned.canActivate, "explicit null contract permits unassigned activation")
+var usernameRequired = unassignedPayload
+usernameRequired["state"] = "username_required"
+usernameRequired["user"] = ["id": "fixture", "username": "fixture", "account_id": "tg_fixture", "license_expires_at": 2000.0]
+usernameRequired["expires_at"] = 2000.0
+usernameRequired["suggested_username"] = "bridgegram_user"
+let pendingUsername = try decode(usernameRequired)
+check(pendingUsername.needsTelegramUsername && !pendingUsername.canChat && !pendingUsername.canActivate,
+      "bound card starts its term but blocks content until Telegram username is set")
+check(pendingUsername.suggested_username == "bridgegram_user" && pendingUsername.waitingTitle == "设置 Telegram 用户名",
+      "pending Telegram username survives an auth refresh")
 for state in ["unsupported", "loading", "closed", "waiting_account", "unconfigured", "policy_pending"] {
     let value = try decode(payload(mode: "telegram", state: state, assigned: true))
     check(!value.canChat && !value.canActivate, "nonready state denied: " + state)
