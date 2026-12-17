@@ -1669,7 +1669,8 @@ private struct ComposerTextView: UIViewRepresentable {
         if !focused && view.isFirstResponder { view.resignFirstResponder() }
         context.coordinator.resize(view)
     }
-    final class Coordinator: NSObject, UITextVar parent: ComposerTextView
+    final class Coordinator: NSObject, UITextViewDelegate {
+        var parent: ComposerTextView
         init(_ parent: ComposerTextView) { self.parent = parent }
         func textView(_ view: UITextView, shouldChangeTextIn range: NSRange, replacementText text: String) -> Bool {
             parent.mentions = parent.mentions.compactMap { $0.edited(range: range, replacement: text) }
@@ -2813,7 +2814,7 @@ private final class ComposerTemporaryFile: Identifiable {
     let url: URL
     init(filename: String, bytes: Data? = nil) throws {
         let folder = FileManager.default.temporaryDirectory
-            .appendingPathComponent("BridgeOutgoing-" + UUD().uuidString, isDirectory: true)
+            .appendingPathComponent("BridgeOutgoing-" + UUID().uuidString, isDirectory: true)
         let file = folder.appendingPathComponent(filename)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false,
                                                attributes: [.protectionKey: FileProtectionType.complete])
@@ -4119,7 +4120,7 @@ private struct MessageMediaView: View {
             if let media = message.media {
                 VStack(alignment: .leading, spacing: 8) {
                     if media.kind == "link", media.has_text == true { RichMessageText(message: message) }
-                    if media.kind == "photo" { ph) } else { card(media) }
+                    if media.kind == "photo" { photo(media) } else { card(media) }
                     if media.kind != "link", media.has_text == true {
                         RichMessageText(message: message)
                             .frame(width: media.kind == "photo" ? safeThumbnail.map(imageDisplaySize)?.width ?? 180 : nil,

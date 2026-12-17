@@ -449,7 +449,7 @@ import Foundation
         await eventually("new initial 50-message window") {
             !store.loadingMessages && store.messages.count == 50 && store.messages.first?.id == "1"
         }
-        APIClient.messagePages[50] = APIClient.page(ray(51...100))
+        APIClient.messagePages[50] = APIClient.page(Array(51...100))
         APIClient.messagePages[200] = APIClient.page(Array(1...100))
         let initialGapRequests = APIClient.paths.count
         try? await store.pollCurrentChat()
@@ -875,7 +875,7 @@ import Foundation
         let changedScopeAccepted = await changedScopeRenewal.value
         check(!changedScopeAccepted && store.auth?.content_scope == "replacement-renewal-scope" && store.chat == nil && store.messages.isEmpty,
               "scope change rejects delayed renewal and clears prior private data")
-        APIClient.renewRplyScope = "unexpected-renewal-scope"
+        APIClient.renewReplyScope = "unexpected-renewal-scope"
         let malformedRenewal = await store.renewLicense("invalid-renewal-response")
         check(!malformedRenewal && store.phase == .signedOut && store.auth == nil && TokenVault.value == nil,
               "renewal changing scope fails closed and clears credentials")
