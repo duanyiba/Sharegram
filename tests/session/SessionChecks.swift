@@ -18,6 +18,10 @@ import Foundation
     static var telegramHandle: String? = nil
     static var activationUsernames: [String] = []
     static var activationKeys: [String] = []
+    static var usernameChecks: [String] = []
+    static var usernameCheckStatus = "available"
+    static var usernameCheckCanSubmit: Bool? = nil
+    static var usernameCheckReplyUsername: String? = nil
     static var pendingUsername: String? = nil
     static var failActivationAfterBinding = false
     static var failUsernameAfterSetting = false
@@ -160,6 +164,13 @@ import Foundation
                 throw URLError(.networkConnectionLost)
             }
             data = Self.authData
+        } else if path == "v1/licenses/username/check" {
+            precondition(method == "POST" && body?.count == 1 && body?["telegram_username"] is String)
+            let requested = body!["telegram_username"] as! String
+            Self.usernameChecks.append(requested)
+            data = Self.json(["username":Self.usernameCheckReplyUsername ?? requested,
+                              "status":Self.usernameCheckStatus,
+                              "can_submit":Self.usernameCheckCanSubmit ?? (Self.usernameCheckStatus == "available")])
         } else if path == "v1/licenses/username" {
             precondition(method == "POST" && body?.count == 1 && body?["telegram_username"] is String)
             Self.activationUsernames.append(body!["telegram_username"] as! String)
@@ -371,10 +382,35 @@ import Foundation
         let blockedPendingProfile = try? await store.profile(.contact("7"))
         check(blockedPendingProfile == nil && APIClient.paths.count == blockedPendingCount,
               "username-required account cannot load chats, contacts or profiles")
+        let beforeInvalidCheck = APIClient.usernameChecks.count
+        check(await store.checkTelegramUsername("a") == .unavailable("用户名需 5–32 位，以字母开头，只能包含字母、数字和下划线") &&
+              APIClient.usernameChecks.count == beforeInvalidCheck,
+              "invalid username is rejected locally without an upstream check")
+        check(await store.checkTelegramUsername("@fresh_name") == .available &&
+              APIClient.usernameChecks.last == "fresh_name",
+              "pending account checks the normalized public username without setting it")
+        APIClient.usernameCheckStatus = "occupied"
+        check(await store.checkTelegramUsername("fresh_name") == .unavailable("用户名不可用") &&
+              APIClient.activationUsernames.isEmpty,
+              "occupied username cannot be submitted and preview does not mutate Telegram")
+        APIClient.usernameCheckStatus = "unknown"
+        check(await store.checkTelegramUsername("fresh_name") == .unknown("暂时无法确认用户名，请稍后重试"),
+              "uncertain Telegram result is not reported as available")
+        APIClient.usernameCheckStatus = "available"; APIClient.usernameCheckCanSubmit = false
+        check(await store.checkTelegramUsername("fresh_name") == .unknown("暂时无法确认用户名"),
+              "server refusal overrides an available preview status")
+        APIClient.usernameCheckCanSubmit = nil; APIClient.usernameCheckReplyUsername = "other_name"
+        check(await store.checkTelegramUsername("fresh_name") == .unknown(""),
+              "username preview rejects a response for a different input")
+        APIClient.usernameCheckReplyUsername = nil
         APIClient.pendingUsername = "bridgegram_user"
         await store.refreshStatus()
-        check(store.auth?.suggested_username == "bridgegram_user" && store.auth?.waitingTitle == "设置 Telegram 用户名",
+        check(store.auth?.suggested_username == "bridgegram_user" && store.auth?.waitingTitle == "设置用户名",
               "foreground status restores the pending username setup")
+        let beforePendingCheck = APIClient.usernameChecks.count
+        check(await store.checkTelegramUsername("bridgegram_user") == .unknown("请刷新账号状态后重试") &&
+              APIClient.usernameChecks.count == beforePendingCheck,
+              "uncertain prior save does not start a new username preview")
         let pendingAgain: AuthReply = try! JSONDecoder().decode(AuthReply.self, from: APIClient.authData)
         check(pendingAgain.needsTelegramUsername && !pendingAgain.canChat,
               "login and foreground status can recover the username-required step")

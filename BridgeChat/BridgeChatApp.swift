@@ -1784,6 +1784,10 @@ struct AccountScreen: View {
     @State private var activationAttempt = UUID()
     @State private var confirmUsername = false
     @State private var telegramUsernameInput = ""
+    @State private var usernameAvailability: UsernameAvailability?
+    @State private var checkedTelegramUsername = ""
+    @State private var checkingTelegramUsername = false
+    @State private var usernameCheckVersion = 0
     @EnvironmentObject private var store: SessionStore
     @Environment(\.openURL) private var openURL
     @Environment(\.scenePhase) private var scenePhase
@@ -1795,10 +1799,21 @@ struct AccountScreen: View {
     @State private var renewalKey = ""
     @FocusState private var keyFocused: Bool
     @FocusState private var renewalFocused: Bool
-    private var validTelegramUsername: Bool {
+    private var normalizedTelegramUsername: String {
         var value = telegramUsernameInput.trimmingCharacters(in: .whitespacesAndNewlines)
         if value.hasPrefix("@") { value.removeFirst() }
-        return value.range(of: "^[A-Za-z][A-Za-z0-9_]{4,31}$", options: .regularExpression) != nil
+        return value
+    }
+    private var validTelegramUsername: Bool {
+        normalizedTelegramUsername.range(of: "^[A-Za-z][A-Za-z0-9_]{4,31}$", options: .regularExpression) != nil
+    }
+    private var canSaveTelegramUsername: Bool {
+        guard validTelegramUsername, !store.busy, store.auth?.needsTelegramUsername == true else { return false }
+        if let pending = store.auth?.suggested_username {
+            return pending.caseInsensitiveCompare(normalizedTelegramUsername) == .orderedSame
+        }
+        return !checkingTelegramUsername && checkedTelegramUsername == normalizedTelegramUsername
+            && usernameAvailability == .available
     }
     private var expiry: Double? {
         guard store.auth?.user?.account_id != nil else { return nil }
@@ -1829,7 +1844,9 @@ struct AccountScreen: View {
                 }
                 if let kind = store.auth?.licenseKind, store.auth?.user?.account_id != nil {
                     settingsValue("卡类型", symbol: "key", value: kind == .exclusive ? "专属卡" : "时长卡")
-                    Text(store.auth?.contentDescription ?? "").font(.footnote).foregroundColor(.secondary)
+                    if store.auth?.needsTelegramUsername != true {
+                        Text(store.auth?.contentDescription ?? "").font(.footnote).foregroundColor(.secondary)
+                    }
                 }
                 if store.auth?.hasReservedAccount == true {
                     settingsValue("专属账号归属", symbol: "person.crop.circle.badge.checkmark", value: "归你使用")
@@ -1837,7 +1854,7 @@ struct AccountScreen: View {
                         .font(.footnote).foregroundColor(.secondary)
                 }
             }
-            if store.auth?.canRenewTimedLicense == true {
+            if store.auth?.canRenewTimedLicense == true && store.auth?.needsTelegramUsername != true {
                 Section {
                     Text("输入一张未使用的时长卡，将时长累加到原到期时间；当前账号、好友和消息保持不变。")
                         .font(.subheadline).foregroundColor(.secondary)
@@ -1860,13 +1877,11 @@ struct AccountScreen: View {
             }
             if store.auth?.needsTelegramUsername == true {
                 Section {
-                    Text("卡密已激活，账号已分配并开始计时。完成 Telegram 公开用户名设置后，聊天与好友才会同步。")
-                        .font(.subheadline).foregroundColor(.secondary)
-                    Button("设置 Telegram 用户名") { openUsernameSheet() }
+                    Button("设置用户名") { openUsernameSheet() }
                         .frame(maxWidth: .infinity, minHeight: 40)
                         .disabled(store.busy)
                         .accessibilityIdentifier("settings.setTelegramUsername")
-                } header: { Text("完成账号设置") }
+                }
             } else if store.auth?.canActivate == true {
                 Section {
                     Text(store.auth?.hasReservedAccount == true ? "绑定有效卡密，继续使用你原有的专属账号。" : "绑定管理员提供的卡密后，按卡类型开通使用权限。")
@@ -1929,28 +1944,29 @@ struct AccountScreen: View {
             NavigationView {
                 Form {
                     Section {
-                        TextField("例如 bridgegram_user", text: $telegramUsernameInput)
+                        TextField("输入用户名", text: $telegramUsernameInput)
                             .textInputAutocapitalization(.never).disableAutocorrection(true)
                             .disabled(store.auth?.suggested_username != nil)
+                            .submitLabel(.done).onSubmit {
+                                if canSaveTelegramUsername { submitTelegramUsername() }
+                            }
                             .accessibilityIdentifier("settings.telegramUsernameInput")
-                    } footer: {
-                        if store.auth?.suggested_username != nil {
-                            Text("上次用户名修改结果尚未确认，请用原用户名重试。")
-                        } else {
-                            Text("卡密已激活并开始计时。设置 @username 成功后才会同步聊天；取消后可从设置继续。")
-                        }
+                        telegramUsernameStatus
                     }
                 }
-                .navigationTitle("设置 Telegram 用户名")
+                .navigationTitle("设置用户名")
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) {
-                        Button("取消") { telegramUsernameInput = ""; confirmUsername = false }
+                        Button("稍后") { resetTelegramUsernameCheck(); telegramUsernameInput = ""; confirmUsername = false }
                     }
                     ToolbarItem(placement: .confirmationAction) {
-                        Button("保存用户名") { submitTelegramUsername() }
-                            .disabled(!validTelegramUsername || store.busy || store.auth?.needsTelegramUsername != true)
+                        Button(store.auth?.suggested_username == nil ? "保存" : "继续确认") { submitTelegramUsername() }
+                            .disabled(!canSaveTelegramUsername)
                     }
                 }
+            }
+            .task(id: telegramUsernameInput + "#" + String(usernameCheckVersion)) {
+                await checkTelegramUsernameInput()
             }
             .interactiveDismissDisabled()
         }
@@ -1968,6 +1984,13 @@ struct AccountScreen: View {
         .onDisappear { clearPrivateInput() }
         .onChange(of: store.auth?.canActivate) { if $0 != true { key = ""; keyFocused = false } }
         .onChange(of: store.auth?.contentIdentity) { _ in clearPrivateInput() }
+        .onChange(of: store.auth?.needsTelegramUsername) {
+            if $0 != true {
+                resetTelegramUsernameCheck()
+                telegramUsernameInput = ""
+                confirmUsername = false
+            }
+        }
         .onChange(of: scenePhase) { if $0 != .active { clearPrivateInput() } }
     }
     private func activate() {
@@ -1991,17 +2014,14 @@ struct AccountScreen: View {
     }
     private func openUsernameSheet() {
         guard store.auth?.needsTelegramUsername == true, !store.busy else { return }
+        resetTelegramUsernameCheck()
         telegramUsernameInput = store.auth?.suggested_username ?? ""
         confirmUsername = true
     }
     private func submitTelegramUsername() {
-        guard store.auth?.needsTelegramUsername == true, !store.busy else { return }
-        let submittedUsername = telegramUsernameInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !submittedUsername.isEmpty else {
-            usernameSetupFailure = true
-            activationFailure = "请输入 Telegram 公开用户名。"
-            return
-        }
+        guard canSaveTelegramUsername else { return }
+        let submittedUsername = normalizedTelegramUsername
+        resetTelegramUsernameCheck()
         telegramUsernameInput = ""; confirmUsername = false
         let attempt = UUID()
         activationAttempt = attempt; activationFailure = nil; usernameSetupFailure = true
@@ -2026,9 +2046,77 @@ struct AccountScreen: View {
     private func clearPrivateInput() {
         activationAttempt = UUID(); activationFailure = nil; usernameSetupFailure = false
         key = ""; keyFocused = false; renewalKey = ""; renewalFocused = false
+        resetTelegramUsernameCheck()
         telegramUsernameInput = ""; confirmUsername = false
         store.cancelLicenseRenewal()
         confirmInstall = false; pendingInstallURL = nil; confirmLogout = false
+    }
+    @ViewBuilder private var telegramUsernameStatus: some View {
+        if store.auth?.suggested_username != nil {
+            Text("正在确认用户名，请继续")
+                .font(.footnote).foregroundColor(.secondary)
+        } else if !normalizedTelegramUsername.isEmpty {
+            if !validTelegramUsername {
+                Label("用户名需 5–32 位，以字母开头", systemImage: "exclamationmark.circle")
+                    .foregroundColor(.orange)
+            } else if checkingTelegramUsername {
+                HStack(spacing: 8) {
+                    ProgressView()
+                    Text("正在检测用户名…")
+                }.foregroundColor(.secondary)
+            } else if checkedTelegramUsername == normalizedTelegramUsername,
+                      let availability = usernameAvailability {
+                switch availability {
+                case .available:
+                    Label("用户名可用", systemImage: "checkmark.circle.fill")
+                        .foregroundColor(.green)
+                case .unavailable(let reason):
+                    Label(reason.isEmpty ? "用户名不可用" : reason, systemImage: "xmark.circle.fill")
+                        .foregroundColor(.red)
+                case .unknown(let reason):
+                    HStack {
+                        Label(reason.isEmpty ? "暂时无法确认用户名" : reason, systemImage: "exclamationmark.circle")
+                            .foregroundColor(.orange)
+                        Spacer()
+                        Button("重试") { usernameCheckVersion &+= 1 }
+                    }
+                }
+            }
+        }
+    }
+    private func resetTelegramUsernameCheck() {
+        usernameCheckVersion &+= 1
+        usernameAvailability = nil
+        checkedTelegramUsername = ""
+        checkingTelegramUsername = false
+    }
+    private func checkTelegramUsernameInput() async {
+        usernameAvailability = nil
+        checkedTelegramUsername = ""
+        checkingTelegramUsername = false
+        guard confirmUsername, scenePhase == .active,
+              store.auth?.needsTelegramUsername == true,
+              store.auth?.suggested_username == nil,
+              validTelegramUsername,
+              let accountID = store.auth?.user?.account_id else { return }
+        let input = normalizedTelegramUsername
+        checkingTelegramUsername = true
+        do {
+            try await Task.sleep(nanoseconds: 400_000_000)
+        } catch { return }
+        guard !Task.isCancelled, confirmUsername, scenePhase == .active,
+              store.auth?.needsTelegramUsername == true,
+              store.auth?.user?.account_id == accountID,
+              normalizedTelegramUsername == input else { return }
+        let result = await store.checkTelegramUsername(input)
+        guard !Task.isCancelled, confirmUsername, scenePhase == .active,
+              store.auth?.needsTelegramUsername == true,
+              store.auth?.suggested_username == nil,
+              store.auth?.user?.account_id == accountID,
+              normalizedTelegramUsername == input else { return }
+        checkedTelegramUsername = input
+        usernameAvailability = result
+        checkingTelegramUsername = false
     }
     private func settingsValue(_ title: String, symbol: String, value: String) -> some View {
         HStack(spacing: 10) {

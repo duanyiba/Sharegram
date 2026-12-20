@@ -233,6 +233,46 @@ import CryptoKit
         }
     }
 
+    func checkTelegramUsername(_ input: String) async -> UsernameAvailability {
+        var handle = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        if handle.hasPrefix("@") { handle.removeFirst() }
+        guard handle.range(of: "^[A-Za-z][A-Za-z0-9_]{4,31}$", options: .regularExpression) != nil else {
+            return .unavailable("用户名需 5–32 位，以字母开头，只能包含字母、数字和下划线")
+        }
+        guard foreground, !busy, auth?.needsTelegramUsername == true,
+              auth?.suggested_username == nil, let requestToken = token,
+              let accountID = auth?.user?.account_id else {
+            return .unknown("请刷新账号状态后重试")
+        }
+        let requestEpoch = epoch, requestRevision = authorizationRevision
+        do {
+            let reply: UsernameCheckReply = try await authorized("v1/licenses/username/check", method: "POST", body: [
+                "telegram_username": handle
+            ])
+            guard !Task.isCancelled, requestEpoch == epoch, requestRevision == authorizationRevision,
+                  token == requestToken, auth?.needsTelegramUsername == true,
+                  auth?.suggested_username == nil, auth?.user?.account_id == accountID,
+                  reply.username.caseInsensitiveCompare(handle) == .orderedSame else {
+                return .unknown("")
+            }
+            switch reply.status {
+            case "available": return reply.can_submit ? .available : .unknown("暂时无法确认用户名")
+            case "occupied", "invalid": return .unavailable("用户名不可用")
+            default: return .unknown("暂时无法确认用户名，请稍后重试")
+            }
+        } catch {
+            guard !Task.isCancelled, requestEpoch == epoch, token == requestToken,
+                  auth?.needsTelegramUsername == true, auth?.user?.account_id == accountID else {
+                return .unknown("")
+            }
+            if let failure = error as? APIError {
+                if failure.status == 429 { return .unknown("检测过于频繁，请稍后重试") }
+                if failure.status == 404 { return .unknown("服务器需要更新后才能检测用户名") }
+            }
+            return .unknown("暂时无法确认用户名，请稍后重试")
+        }
+    }
+
     @discardableResult func setTelegramUsername(_ input: String) async -> String? {
         guard foreground, !busy, auth?.needsTelegramUsername == true else { return nil }
         var handle = input.trimmingCharacters(in: .whitespacesAndNewlines)

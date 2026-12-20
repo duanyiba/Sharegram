@@ -40,6 +40,16 @@ struct PlatformUser: Decodable {
     let license_expires_at: Double?
     let reserved_account_id: String?
 }
+struct UsernameCheckReply: Decodable {
+    let username: String
+    let status: String
+    let can_submit: Bool
+}
+enum UsernameAvailability: Equatable {
+    case available
+    case unavailable(String)
+    case unknown(String)
+}
 enum LicenseKind: String, Hashable { case exclusive, timed }
 struct ContentIdentity: Hashable {
     let userID: String
@@ -139,7 +149,7 @@ struct AuthReply: Decodable {
     }
     var waitingTitle: String {
         if mode != "telegram" || state == "unconfigured" { return "等待服务器配置" }
-        if needsTelegramUsername { return "设置 Telegram 用户名" }
+        if needsTelegramUsername { return "设置用户名" }
         if canActivate { return hasReservedAccount ? "专属账号待续期" : "激活使用权限" }
         if state == "policy_pending" { return "正在准备数据范围" }
         if !hasContentContract || (state == "ready" && !canChat) { return "等待账号确认" }
@@ -149,7 +159,7 @@ struct AuthReply: Decodable {
         if mode != "telegram" || state == "unconfigured" {
             return "服务器尚未启用真实 Telegram 服务，请等待管理员完成后台配置后刷新。"
         }
-        if needsTelegramUsername { return "账号已分配，卡密已激活并开始计时。请在设置中完成 Telegram 公开用户名，确认后即可同步消息。" }
+        if needsTelegramUsername { return "请在设置中设置用户名。" }
         if canActivate { return hasReservedAccount ? "你的专属账号归属仍有效，请在设置中绑定新卡密继续使用。" : "请在设置中绑定卡密，开通后按卡类型使用相应的数据范围。" }
         if state == "policy_pending" { return "服务器正在准备当前卡密的数据范围，完成后即可使用，请稍后刷新。" }
         if !hasContentContract || (state == "ready" && !canChat) { return "服务器尚未确认当前卡密的数据范围，请联系管理员更新服务后刷新。" }
