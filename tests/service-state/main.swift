@@ -40,7 +40,7 @@ usernameRequired["suggested_username"] = "bridgegram_user"
 let pendingUsername = try decode(usernameRequired)
 check(pendingUsername.needsTelegramUsername && !pendingUsername.canChat && !pendingUsername.canActivate,
       "bound card starts its term but blocks content until Telegram username is set")
-check(pendingUsername.suggested_username == "bridgegram_user" && pendingUsername.waitingTitle == "设置 Telegram 用户名",
+check(pendingUsername.suggested_username == "bridgegram_user" && pendingUsername.waitingTitle == "设置用户名",
       "pending Telegram username survives an auth refresh")
 for state in ["unsupported", "loading", "closed", "waiting_account", "unconfigured", "policy_pending"] {
     let value = try decode(payload(mode: "telegram", state: state, assigned: true))

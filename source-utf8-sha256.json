@@ -44,7 +44,7 @@
   "capture-preview.sh": "1145b660d72e009f52747d8eac33299aa8a92ace20f50bcf8dd71b7c971282af",
   "emoji-assets-sha256.json": "4abdb5f39aa6486678aad3aab2dc0035db55dacad697c83b80f80941f464cede",
   "macbuild.sh": "8c7b3ced17ba1b5069d583a12b22e1da0c5cbe23615b17589a96fd0c11376161",
-  "tests/service-state/main.swift": "7ad87740c401e30eea0de7f3fbf1878a978bef5850408f1a18bd38ab24da5c0f",
+  "tests/service-state/main.swift": "02a023b072c74d24bc7c1053c7fd9e3f84276db99155ea29c0362b37d51bed1b",
   "tests/session/SearchChecks.swift": "7935b2ca031eed25adb519ab57f9986edd8d096a38c259ed604246a30987b15a",
   "tests/session/SessionChecks.swift": "30bc95fc5c4f94c3042ceac441f057aac50883629254d06d0095434dfe51c0d5",
   "verify-encoding.py": "5df3730957e8b8623a9129eed34199c1e3615d573d5d9272bbcc5e703ce76539",
