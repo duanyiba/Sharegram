@@ -47,6 +47,8 @@ import Foundation
     static var renewReplyScope: String?
     static var chatPinned = false
     static var chatDeleted = false
+    static var chatArchived = false
+    static var otherChatUnread: Int?
     static var failChatAction = false
     static var holdNextChatAction = false
     static var heldChatAction: CheckedContinuation<Data, Error>?
@@ -75,6 +77,10 @@ import Foundation
     static var addedUsernames: [String] = []
     static var memberAdds: [String] = []
     static var mismatchMemberAdd = false
+    static var removedContactIDs: [String] = []
+    static var blockedContactChanges: [(String, Bool)] = []
+    static var holdNextContactMutation = false
+    static var heldContactMutation: CheckedContinuation<Data, Error>?
     static var sendRequestIDs: [String] = []
     static let stickerID = String(repeating: "s", count: 32)
     static var stickerPosts: [String] = []
@@ -123,7 +129,17 @@ import Foundation
              "outgoing": false, "date": Double(number)]
         }, "has_more": candidates.count > selected.count])
     }
-    static var chats: Data { json(["chats":[["id":"10", "title":"Isolated conversation", "last_message":chatDeleted ? "" : "Test", "unread_count":1, "is_pinned":chatPinned]]]) }
+    static var chats: Data {
+        var rows: [[String: Any]] = [["id":"10", "title":"Isolated conversation",
+                                    "last_message":chatDeleted ? "" : "Test",
+                                    "unread_count":1, "is_pinned":chatPinned,
+                                    "is_archived":chatArchived]]
+        if let unread = otherChatUnread {
+            rows.append(["id":"11", "title":"Another conversation", "last_message":"New message",
+                         "unread_count":unread])
+        }
+        return json(["chats":rows])
+    }
     static var sent: Data { json(["id":"102", "chat_id":"10", "text":"Test send", "outgoing":true, "date":2, "status":"sent"]) }
     static var authData: Data {
         let now = Date().timeIntervalSince1970
@@ -192,11 +208,25 @@ import Foundation
             precondition(body?["caption"] as? String == "附件" && body?["chat_id"] as? String == "10")
             data = Self.json(["id":"111","chat_id":"10","text":"附件","outgoing":true,"date":5,"status":"sent"])
         } else if path == "v1/actions" {
-            precondition(method == "POST" && body?["action"] as? String == "react" && body?["message_id"] as? String == "101")
-            data = Self.json(["ok":true])
+            precondition(method == "POST" && body?["request_id"] is String)
+            switch body?["action"] as? String {
+            case "react":
+                precondition(body?["chat_id"] as? String == "10" && body?["message_id"] as? String == "101")
+                data = Self.json(["ok":true])
+            case "vote":
+                precondition(body?["chat_id"] as? String == "10" && body?["message_id"] as? String == "101"
+                             && body?["option_ids"] as? [Int] == [0])
+                data = Self.json(["ok":true])
+            case "create_poll":
+                precondition(body?["chat_id"] as? String == "-500" && body?["question"] as? String == "选哪一个？"
+                             && body?["options"] as? [String] == ["一", "二"]
+                             && body?["anonymous"] as? Bool == true && body?["multiple"] as? Bool == false)
+                data = Self.json(["ok":true, "pending":false, "message_id":"200"])
+            default: fatalError("Unexpected message action")
+            }
         } else if path == "v1/profile" {
             precondition(method == "POST")
-            data = Self.json(["user":["id":"7","display_name":"林晓","username":"lin_xiao"],"bio":"简介","avatar":"AQID"])
+            data = Self.json(["user":["id":"7","display_name":"林晓","username":"lin_xiao", "blocked":false],"bio":"简介","avatar":"AQID"])
         } else if path == "v1/media" {
             precondition(method == "POST" && body?["message_id"] as? String == "103")
             data = Self.json(["offset":0, "size":3, "token":body?["variant"] as? String == "file" ? "swapped" : String(repeating:"p", count:32), "data":"AQID"])
@@ -242,11 +272,16 @@ import Foundation
                 Self.holdNextRenewal = false; Self.heldRenewalData = renewal
                 data = try await withCheckedThrowingContinuation { Self.heldRenewal = $0 }
             } else { data = renewal }
-        } else if path == "v1/chats/10/pin" || path == "v1/chats/10/delete" {
+        } else if path == "v1/chats/10/pin" || path == "v1/chats/10/delete"
+                    || path == "v1/chats/10/archive" {
             precondition(method == "POST" && body?.count == 1)
             Self.chatActions.append(path)
             if Self.failChatAction { throw APIError(status: 409, message: "无法确认这些消息归属于当前用户。") }
             if path.hasSuffix("/pin") { precondition(body?["pinned"] is Bool); Self.chatPinned = body?["pinned"] as! Bool }
+            else if path.hasSuffix("/archive") {
+                precondition(body?["archived"] is Bool)
+                Self.chatArchived = body?["archived"] as! Bool
+            }
             else { precondition(body?["confirm"] as? Bool == true); Self.chatDeleted = true }
             if Self.holdNextChatAction {
                 Self.holdNextChatAction = false
@@ -296,6 +331,22 @@ import Foundation
                 Self.holdNextContacts = false
                 data = try await withCheckedThrowingContinuation { Self.heldContacts = $0 }
             } else { data = Self.contacts }
+        } else if path == "v1/contacts/blocked?offset=0&limit=50" {
+            precondition(method == "GET")
+            data = Self.json(["contacts":[["id":"7", "display_name":"Blocked person",
+                                           "username":"blocked_person", "blocked":true]],
+                              "next_offset":NSNull()])
+        } else if path == "v1/contacts/7/remove" {
+            precondition(method == "POST" && body?.isEmpty == true)
+            Self.removedContactIDs.append("7")
+            if Self.holdNextContactMutation {
+                Self.holdNextContactMutation = false
+                data = try await withCheckedThrowingContinuation { Self.heldContactMutation = $0 }
+            } else { data = Self.json(["ok":true]) }
+        } else if path == "v1/contacts/7/block" {
+            precondition(method == "POST" && body?.count == 1 && body?["blocked"] is Bool)
+            Self.blockedContactChanges.append(("7", body?["blocked"] as! Bool))
+            data = Self.json(["ok":true])
         } else if ["v1/contacts/7/chat", "v1/contacts/8/chat", "v1/contacts/9/chat"].contains(path) {
             precondition(method == "POST" && body?.isEmpty == true)
             if Self.holdNextContactOpen {
@@ -319,7 +370,7 @@ import Foundation
             let query = URLComponents(string: "https://isolated.invalid/" + path)?.queryItems ?? []
             let limit = Int(query.first(where: { $0.name == "limit" })?.value ?? "") ?? 50
             let before = Int(query.first(where: { $0.name == "before" })?.value ?? "")
-            let page = path.hasPrefix("v1/chats/-10020/")
+            let page = path.hasPrefix("v1/chats/-10020/") || path.hasPrefix("v1/chats/-500/")
                 ? Self.json(["messages":[], "has_more":false])
                 : (Self.historyOverrides[path] ?? (Self.historyIDs == nil
                     ? Self.messagePages[limit] ?? Self.messages
@@ -334,8 +385,8 @@ import Foundation
 }
 
 @main struct SessionChecks {
-    @MainActor static func eventually(_ label: String, _ condition: () -> Bool) async {
-        for _ in 0..<300 {
+    @MainActor static func eventually(_ label: String, attempts: Int = 300, _ condition: () -> Bool) async {
+        for _ in 0..<attempts {
             if condition() { return }
             try? await Task.sleep(nanoseconds: 10_000_000)
         }
@@ -446,6 +497,13 @@ import Foundation
         check(installedStickers.count == 1, "installed stickers use the selected source")
         let bitmap = try? await store.stickerImage(stickers[0].id)
         check(bitmap == Data([1,2,3]), "sticker image uses authorized transport")
+        let custom = try? await store.customEmojiArtwork(stickers[0].id)
+        check(custom?.data == Data([1,2,3]) && custom?.animated == false,
+              "custom emoji artwork uses the authorized short-lived image reference")
+        let customEntity = try! JSONDecoder().decode(RichEntity.self, from: APIClient.json([
+            "offset":0, "length":2, "type":"custom_emoji", "sticker_id":APIClient.stickerID]))
+        check(customEntity.sticker_id == APIClient.stickerID,
+              "custom emoji entity keeps its scoped image token and UTF-16 position")
         let chat = store.chats[0]
 
         let pic = Message(id:"103",chat_id:"10",text:"",outgoing:false,date:1,status:"sent",
@@ -477,6 +535,17 @@ import Foundation
         check(APIClient.paths.count == requestCount, "overlapping refresh does not duplicate request")
         APIClient.heldMessages?.resume(returning: APIClient.messages); APIClient.heldMessages = nil
         await eventually("initial message completion") { !store.loadingMessages && store.messages.count == 1 }
+        APIClient.otherChatUnread = 2
+        await eventually("another conversation refreshes while a chat is open", attempts: 1200) {
+            store.chat?.id == "10" && store.chats.contains(where: { $0.id == "11" && $0.unread_count == 2 })
+        }
+        check(store.chat?.id == "10" && store.chats.contains(where: { $0.id == "11" && $0.unread_count == 2 }),
+              "foreground polling refreshes another chat without leaving the open conversation")
+        APIClient.otherChatUnread = nil
+        await eventually("background list refresh settles") { !store.loadingChats }
+        await store.refreshChats(clearError: false)
+        check(!store.chats.contains(where: { $0.id == "11" }),
+              "restoring the list removes the isolated other-chat test row")
         let rejectedSticker = await store.sendSticker(chatID: "11", sticker: stickers[0])
         check(!rejectedSticker && APIClient.stickerPosts.isEmpty, "sticker from another chat is not sent")
         let acceptedSticker = await store.sendSticker(chatID: "10", sticker: stickers[0])
@@ -659,6 +728,16 @@ import Foundation
             check(progress.count == 3 && progress.last == 1 && !store.busy, "upload progress completes only after message acknowledgement")
             let reaction = try await store.messageAction("react", chatID:"10", messageID:"101", options:["emoji":"👍", "add":true])
             check(reaction.ok, "reaction request carries message and chat")
+            let vote = try await store.messageAction("vote", chatID:"10", messageID:"101",
+                                                     options:["option_ids":[0]])
+            check(vote.ok, "poll voting keeps the selected message and option within the active chat")
+            let group = Chat(id:"-500", title:"Group", last_message:"", unread_count:0)
+            store.chat = group
+            let poll = try await store.createPoll(chatID:"-500", question:"选哪一个？",
+                                                  options:["一", "二"], anonymous:true,
+                                                  multiple:false, requestID:UUID())
+            check(poll.ok && poll.message_id == "200", "poll creation sends the current group and returns its message")
+            store.chat = chat
             do {
                 try await store.sendAttachment(file, chatID:"20", caption:"", replyTo:nil) { _ in }
                 fatalError("cross-chat attachment")
@@ -855,6 +934,29 @@ import Foundation
         store.foregroundChanged(true)
         await eventually("return from background addition") { store.phase == .ready }
 
+        await store.refreshContacts()
+        let removable = store.contacts.first { $0.id == "7" }!
+        try! await store.removeContact(removable)
+        check(APIClient.removedContactIDs.last == "7" && !store.contacts.contains(where: { $0.id == "7" })
+              && store.contactActionID == nil,
+              "timed contact removal updates only the selected current-scope contact")
+        let priorBlockRequests = APIClient.paths.filter { $0.hasSuffix("/block") }.count
+        do { try await store.setContactBlocked("7", blocked: true) }
+        catch { }
+        check(APIClient.paths.filter { $0.hasSuffix("/block") }.count == priorBlockRequests,
+              "timed card never sends account-wide block requests")
+        await store.refreshContacts()
+        APIClient.holdNextContactMutation = true
+        let lateRemove = Task { try? await store.removeContact(removable) }
+        await eventually("held contact removal") { APIClient.heldContactMutation != nil }
+        APIClient.contentScope = "timed-scope-4"
+        await store.refreshStatus()
+        APIClient.heldContactMutation?.resume(returning: APIClient.json(["ok":true]))
+        APIClient.heldContactMutation = nil
+        await lateRemove.value
+        check(store.contacts.isEmpty && store.contactActionID == nil,
+              "scope rotation discards late contact mutation response")
+
         APIClient.contentPolicy = "telegram_full"
         await store.refreshStatus()
         check(store.phase == .waiting && store.auth?.canChat == false && store.chats.isEmpty,
@@ -880,6 +982,17 @@ import Foundation
               "reactivated exclusive account waits for a Telegram username")
         await store.setTelegramUsername("@renewed_owner")
         check(store.phase == .ready && store.auth?.licenseKind == .exclusive, "renewal establishes a newly verified content scope")
+        await store.refreshContacts()
+        let blockedPage = try! await store.blockedContactsPage()
+        check(blockedPage.contacts.first?.blocked == true && blockedPage.next_offset == nil,
+              "exclusive card loads bounded server black list")
+        try! await store.setContactBlocked("7", blocked: true)
+        check(APIClient.blockedContactChanges.last?.0 == "7" &&
+              APIClient.blockedContactChanges.last?.1 == true && store.contactActionID == nil,
+              "exclusive card can block its selected Telegram contact")
+        try! await store.setContactBlocked("7", blocked: false)
+        check(APIClient.blockedContactChanges.last?.1 == false,
+              "exclusive card can unblock a verified Telegram contact")
         APIClient.licenseKind = "timed"; APIClient.contentPolicy = "explicit_contacts_v1"; APIClient.contentScope = "renewal-scope"
         APIClient.fixedExpiry = Date().timeIntervalSince1970 + 120
         await store.refreshStatus(); await store.refreshContacts()
@@ -1055,6 +1168,12 @@ import Foundation
               "pin operation updates server-backed list without changing friends")
         let unpinned = await store.setPinned(chat, pinned: false)
         check(unpinned && store.chats.first?.isPinned == false, "unpin submits false and refreshes authoritative state")
+        let archived = await store.setArchived(chat, archived: true)
+        check(archived && store.chats.first?.isArchived == true && APIClient.chatActions.last == "v1/chats/10/archive",
+              "archive action follows the server result and keeps the chat available")
+        let restored = await store.setArchived(chat, archived: false)
+        check(restored && store.chats.first?.isArchived == false,
+              "restoring an archived conversation submits the opposite state")
         APIClient.failChatAction = true
         let originalPreview = store.chats.first?.last_message
         let rejectedDeletion = await store.deleteChatMessages(chat)

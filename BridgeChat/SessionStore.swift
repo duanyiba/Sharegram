@@ -2,6 +2,12 @@ import Foundation
 import SwiftUI
 import CryptoKit
 
+struct CustomEmojiArtwork {
+    let data: Data
+    let animated: Bool
+    let repaint: Bool
+}
+
 @MainActor final class SessionStore: ObservableObject {
     enum Phase { case signedOut, validating, waiting, ready }
     @Published var phase: Phase = .signedOut
@@ -23,6 +29,7 @@ import CryptoKit
     @Published var contactsErrorMessage: String?
     @Published var openingContactID: String?
     @Published var addingContact = false
+    @Published var contactActionID: String?
     @Published var renewingLicense = false
     @Published var renewalMessage: String?
     @Published var chatActionID: String?
@@ -50,6 +57,9 @@ import CryptoKit
     private var epoch = 0
     private var foreground = false
     private var poller: Task<Void, Never>?
+    private var openChatListPoller: Task<Void, Never>?
+    private var openChatListPollID: UUID?
+    private var lastOpenChatListPollAt: TimeInterval = 0
     private var expiryTask: Task<Void, Never>?
     private var deadline: TimeInterval?
     private var messageLimit = 50
@@ -77,6 +87,7 @@ import CryptoKit
     private var recentlyAddedContacts: [String: (contact: Contact, expiresAt: TimeInterval)] = [:]
     private var contactOpeningRequest: UUID?
     private var contactAddingRequest: UUID?
+    private var contactActionRequest: UUID?
     private var busyOperation: UUID?
     private var renewalRequest: UUID?
     private var expiryValidationRequest: UUID?
@@ -111,6 +122,7 @@ import CryptoKit
     func foregroundChanged(_ active: Bool) {
         foreground = active
         poller?.cancel()
+        cancelOpenChatListPoll()
         if !active {
             epoch += 1
             lastFullMessagesAt = 0
@@ -154,7 +166,10 @@ import CryptoKit
                             // While a conversation is open, poll its authoritative
                             // history first so incoming edits and deletions arrive
                             // without waiting behind the hidden list refresh.
-                            if self.chat != nil { try await self.pollCurrentChat() }
+                            if self.chat != nil {
+                                defer { self.refreshOtherChatsIfDue() }
+                                try await self.pollCurrentChat()
+                            }
                             else { await self.refreshChats(clearError: false) }
                         }
                     } catch { if !Task.isCancelled { self.present(error) } }
@@ -163,6 +178,29 @@ import CryptoKit
                 // entire chat list and needs a shorter foreground interval.
                 let interval: UInt64 = self.chat == nil ? 3_000_000_000 : 2_000_000_000
                 do { try await Task.sleep(nanoseconds: interval) } catch { return }
+            }
+        }
+    }
+
+    private func cancelOpenChatListPoll() {
+        openChatListPoller?.cancel(); openChatListPoller = nil
+        openChatListPollID = nil; lastOpenChatListPollAt = 0
+    }
+
+    private func refreshOtherChatsIfDue() {
+        guard foreground, phase == .ready, chat != nil, auth?.canChat == true,
+              !loadingChats, openChatListPoller == nil else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - lastOpenChatListPollAt >= 5 else { return }
+        lastOpenChatListPollAt = now
+        let pollID = UUID()
+        openChatListPollID = pollID
+        openChatListPoller = Task { [weak self] in
+            guard let self = self else { return }
+            await self.refreshChats(clearError: false, reportError: false)
+            if self.openChatListPollID == pollID {
+                self.openChatListPoller = nil
+                self.openChatListPollID = nil
             }
         }
     }
@@ -407,6 +445,7 @@ import CryptoKit
             auth?.content_scope != reply.content_scope || auth?.hasContentContract != reply.hasContentContract)
         if assignmentChanged {
             epoch += 1; resumeChatID = nil
+            cancelOpenChatListPoll()
             cancelLicenseRenewal(); expiryValidationRequest = nil
             cancelChatAction()
             chatSelection = UUID(); busyOperation = nil; busy = false
@@ -445,6 +484,7 @@ import CryptoKit
         let nextPhase: Phase = reply.canChat ? .ready : .waiting
         if nextPhase != .ready {
             if phase == .ready { epoch += 1; busyOperation = nil; busy = false }
+            cancelOpenChatListPoll()
             chatSelection = UUID()
             clearContactContent()
             cancelLicenseRenewal()
@@ -521,21 +561,26 @@ import CryptoKit
         loadingOlderMessages = false; queuedOlderPage = false; queuedManualRefresh = false
         Task { await refreshChats() }
     }
-    func refreshChats(clearError: Bool = true) async {
-        guard phase == .ready, auth?.canChat == true, !loadingChats else { return }
+    func refreshChats(clearError: Bool = true, reportError: Bool = true) async {
+        guard foreground, phase == .ready, auth?.canChat == true, !loadingChats,
+              let identity = auth?.contentIdentity else { return }
         if clearError { errorMessage = nil }
         let requestID = UUID(), requestEpoch = epoch
         chatsRequest = requestID; loadingChats = true
         defer { if chatsRequest == requestID { chatsRequest = nil; loadingChats = false } }
         do {
             let result: ChatsReply = try await authorized("v1/chats")
-            guard chatsRequest == requestID else { return }
+            guard !Task.isCancelled, foreground, chatsRequest == requestID,
+                  requestEpoch == epoch, auth?.contentIdentity == identity else { return }
             chats = result.chats
             if let selectedID = resumeChatID {
                 resumeChatID = nil
                 if let selected = chats.first(where: { $0.id == selectedID }) { open(selected) }
             }
-        } catch { if requestEpoch == epoch { present(error) } }
+        } catch {
+            if reportError, !Task.isCancelled, requestEpoch == epoch,
+               auth?.contentIdentity == identity { present(error) }
+        }
     }
     func refreshCurrentChat() async {
         guard phase == .ready, auth?.canChat == true, chat != nil else { return }
@@ -554,26 +599,40 @@ import CryptoKit
     func setPinned(_ selected: Chat, pinned: Bool) async -> Bool {
         await changeChat(selected, pinned: pinned)
     }
+    func setArchived(_ selected: Chat, archived: Bool) async -> Bool {
+        await changeChat(selected, pinned: nil, archived: archived)
+    }
     func deleteChatMessages(_ selected: Chat) async -> Bool {
         await changeChat(selected, pinned: nil)
     }
     func cancelChatAction() { chatActionRequest = nil; chatActionID = nil }
-    private func changeChat(_ selected: Chat, pinned: Bool?) async -> Bool {
+    private func changeChat(_ selected: Chat, pinned: Bool?, archived: Bool? = nil) async -> Bool {
         guard foreground, phase == .ready, let identity = auth?.contentIdentity,
               chatActionID == nil, chats.contains(where: { $0.id == selected.id }) else { return false }
         let requestID = UUID(), requestEpoch = epoch
         chatActionRequest = requestID; chatActionID = selected.id; errorMessage = nil
         defer { if chatActionRequest == requestID { cancelChatAction() } }
         do {
-            let suffix = pinned == nil ? "/delete" : "/pin"
-            let body: [String: Any] = pinned.map { ["pinned": $0] } ?? ["confirm": true]
+            let suffix = archived != nil ? "/archive" : (pinned == nil ? "/delete" : "/pin")
+            let body: [String: Any] = archived.map { ["archived": $0] }
+                ?? pinned.map { ["pinned": $0] } ?? ["confirm": true]
             let result: OKReply = try await authorized(try chatPath(selected.id) + suffix, method: "POST", body: body)
             guard chatActionRequest == requestID, requestEpoch == epoch, foreground,
                   auth?.contentIdentity == identity else { return false }
             guard result.ok == true else { throw APIError(status: 0, message: "会话操作未得到确认，请刷新后重试。") }
             // A list started before this mutation must not restore its old row state.
             chatsRequest = nil; loadingChats = false
-            if let pinned = pinned {
+            if let archived = archived {
+                chats = chats.map { row in
+                    var updated = row
+                    if row.id == selected.id { updated.is_archived = archived }
+                    return updated
+                }
+                if var selectedChat = chat, selectedChat.id == selected.id {
+                    selectedChat.is_archived = archived
+                    chat = selectedChat
+                }
+            } else if let pinned = pinned {
                 chats = chats.map { row in
                     var updated = row
                     if row.id == selected.id { updated.is_pinned = pinned }
@@ -876,6 +935,57 @@ import CryptoKit
     func cancelContactAdding() {
         contactAddingRequest = nil; addingContact = false
     }
+    func cancelContactAction() {
+        contactActionRequest = nil; contactActionID = nil
+    }
+    func removeContact(_ person: Contact) async throws {
+        guard foreground, phase == .ready, let identity = auth?.contentIdentity,
+              !isExpired(), contactActionID == nil, validContactID(person.id),
+              contacts.contains(where: { $0.id == person.id }) else { throw CancellationError() }
+        let requestID = UUID(), requestEpoch = epoch
+        contactActionRequest = requestID; contactActionID = person.id
+        defer { if contactActionRequest == requestID { cancelContactAction() } }
+        let result: OKReply = try await authorized("v1/contacts/" + person.id + "/remove",
+                                                    method: "POST", body: [:])
+        guard result.ok == true, contactActionRequest == requestID, requestEpoch == epoch,
+              foreground, auth?.contentIdentity == identity else { throw CancellationError() }
+        contactsRequest = nil; loadingContacts = false
+        contacts.removeAll { $0.id == person.id }
+        recentlyAddedContacts.removeValue(forKey: person.id)
+        searchContacts.removeAll { $0.id == person.id }
+    }
+    func setContactBlocked(_ userID: String, blocked: Bool) async throws {
+        guard foreground, phase == .ready, auth?.licenseKind == .exclusive,
+              let identity = auth?.contentIdentity, !isExpired(),
+              contactActionID == nil, validContactID(userID),
+              (!blocked || contacts.contains(where: { $0.id == userID })) else { throw CancellationError() }
+        let requestID = UUID(), requestEpoch = epoch
+        contactActionRequest = requestID; contactActionID = userID
+        defer { if contactActionRequest == requestID { cancelContactAction() } }
+        let result: OKReply = try await authorized("v1/contacts/" + userID + "/block",
+                                                    method: "POST", body: ["blocked": blocked])
+        guard result.ok == true, contactActionRequest == requestID, requestEpoch == epoch,
+              foreground, auth?.contentIdentity == identity else { throw CancellationError() }
+        contacts = contacts.map { item in
+            var updated = item
+            if updated.id == userID { updated.blocked = blocked }
+            return updated
+        }
+    }
+    func blockedContactsPage(offset: Int = 0) async throws -> BlockedContactsReply {
+        guard foreground, phase == .ready, auth?.licenseKind == .exclusive,
+              let identity = auth?.contentIdentity, !isExpired(), 0 <= offset && offset <= 10000
+        else { throw CancellationError() }
+        let requestEpoch = epoch
+        let result: BlockedContactsReply = try await authorized("v1/contacts/blocked?offset=\(offset)&limit=50")
+        guard foreground, phase == .ready, requestEpoch == epoch,
+              auth?.contentIdentity == identity else { throw CancellationError() }
+        guard result.contacts.count <= 50,
+              result.contacts.allSatisfy({ validContactID($0.id) && $0.blocked == true }),
+              result.next_offset == nil || (result.next_offset! > offset && result.next_offset! <= 10000)
+        else { throw APIError(status: 502, message: "黑名单数据无效，请稍后刷新。") }
+        return result
+    }
     private func clearContactContent() {
         clearSearch()
         previousChats.removeAll(); jumpMessageID = nil; pendingContext = ""
@@ -884,6 +994,7 @@ import CryptoKit
         contacts = []; loadingContacts = false; contactsRequest = nil; contactsErrorMessage = nil
         cancelContactOpening()
         cancelContactAdding()
+        cancelContactAction()
     }
     private func present(_ error: Error) {
         guard foreground, !(error is CancellationError), (error as? URLError)?.code != .cancelled else { return }
@@ -1255,6 +1366,21 @@ import CryptoKit
         stickerImages[cacheKey] = data
         return data
     }
+    func customEmojiArtwork(_ id: String) async throws -> CustomEmojiArtwork? {
+        guard validSticker(id), let identity = auth?.contentIdentity else { return nil }
+        let generation = epoch
+        try await beginImage()
+        defer { activeImages -= 1 }
+        let reply: StickerImageReply = try await authorized("v1/stickers/image", method: "POST", body: ["id": id])
+        try Task.checkCancellation()
+        guard generation == epoch, foreground, phase == .ready,
+              identity == auth?.contentIdentity, !isExpired(),
+              let data = mediaData(reply.image),
+              data.count <= (reply.animated == true ? 128 * 1024 : 512 * 1024)
+        else { return nil }
+        return CustomEmojiArtwork(data: data, animated: reply.animated == true,
+                                  repaint: reply.repaint == true)
+    }
     func sendSticker(chatID: String, sticker: Sticker, replyTo: String? = nil) async -> Bool {
         guard chat?.id == chatID, validSticker(sticker.id) else { return false }
         return await sendContent(sticker.id, isSticker: true, replyTo: replyTo, mentions: [])
@@ -1409,6 +1535,25 @@ import CryptoKit
         return response
     }
 
+    func createPoll(chatID: String, question: String, options: [String],
+                    anonymous: Bool, multiple: Bool, requestID: UUID) async throws -> ActionResult {
+        try Task.checkCancellation()
+        guard foreground, phase == .ready, auth?.canChat == true,
+              let selected = chat, selected.id == chatID, selected.canCompose,
+              selected.isGroup || selected.isChannel else { throw CancellationError() }
+        let selection = chatSelection, identity = auth?.contentIdentity
+        let body: [String: Any] = ["action": "create_poll", "chat_id": chatID,
+                                   "request_id": requestID.uuidString.lowercased(),
+                                   "question": question, "options": options,
+                                   "anonymous": anonymous, "multiple": multiple]
+        let response: ActionResult = try await authorized("v1/actions", method: "POST", body: body)
+        try Task.checkCancellation()
+        guard response.ok, foreground, phase == .ready, chatSelection == selection,
+              identity == auth?.contentIdentity, chat?.id == chatID else { throw CancellationError() }
+        await refreshCurrentChat()
+        return response
+    }
+
     func openSavedMessages(from chatID: String) async throws {
         guard auth?.licenseKind == .exclusive else { throw CancellationError() }
         let result = try await messageAction("saved_chat", chatID: chatID)
@@ -1434,6 +1579,7 @@ import CryptoKit
     }
     private func signOutLocal() {
         epoch += 1; TokenVault.clear(); token = nil; api?.cancel(); api = nil
+        cancelOpenChatListPoll()
         authorizationRevision += 1; expiryValidationRequest = nil; cancelLicenseRenewal()
         cancelChatAction()
         chatSelection = UUID(); busyOperation = nil; busy = false

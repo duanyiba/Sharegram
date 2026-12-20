@@ -215,15 +215,18 @@ private struct FloatingTabs: View {
 
 struct ChatListScreen: View {
     private enum ListFilter: Hashable {
-        case all, unread, people, groups, channels
+        case all, unread, people, groups, channels, archive
 
         func includes(_ chat: Chat) -> Bool {
+            if self == .archive { return chat.isArchived }
+            if chat.isArchived { return false }
             switch self {
             case .all: return true
             case .unread: return chat.unread_count > 0
             case .people: return !chat.isGroup && !chat.isChannel
             case .groups: return chat.isGroup
             case .channels: return chat.isChannel
+            case .archive: return false
             }
         }
     }
@@ -236,7 +239,8 @@ struct ChatListScreen: View {
     @State private var confirmDeletion = false
     @State private var viewIsActive = false
     @State private var viewLifecycle = UUID()
-    private var unreadChats: Int { store.chats.filter { $0.unread_count > 0 }.count }
+    private var unreadChats: Int { store.chats.filter { !$0.isArchived && $0.unread_count > 0 }.count }
+    private var archivedChats: Int { store.chats.filter(\.isArchived).count }
     private var visibleChats: [Chat] {
         store.chats.filter { listFilter.includes($0) }
     }
@@ -297,6 +301,7 @@ struct ChatListScreen: View {
                             filter("私聊", active: listFilter == .people) { listFilter = .people }
                             filter("群组", active: listFilter == .groups) { listFilter = .groups }
                             filter("频道", active: listFilter == .channels) { listFilter = .channels }
+                            filter(archivedChats > 0 ? "归档 \(archivedChats)" : "归档", active: listFilter == .archive) { listFilter = .archive }
                         }
                     }
                     if store.loadingChats { ProgressView().scaleEffect(0.8).accessibilityLabel("正在同步会话") }
@@ -305,6 +310,19 @@ struct ChatListScreen: View {
             Divider()
             List {
                 if store.errorMessage != nil { ErrorNotice().padding(16).listRowInsets(EdgeInsets()).listRowSeparator(.hidden) }
+                if listFilter == .all && archivedChats > 0 {
+                    Button { listFilter = .archive } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "archivebox.fill").font(.title3)
+                                .foregroundColor(ChatTheme.accent).frame(width: 54, height: 54)
+                            Text("已归档会话").font(.body.weight(.semibold)).foregroundColor(.primary)
+                            Spacer()
+                            Text(String(archivedChats)).font(.subheadline).foregroundColor(.secondary)
+                            Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundColor(.secondary)
+                        }.padding(.horizontal, 16).padding(.vertical, 5).contentShape(Rectangle())
+                    }.buttonStyle(ChatRowButtonStyle()).accessibilityIdentifier("chats.archive")
+                        .listRowInsets(EdgeInsets()).listRowSeparator(.visible)
+                }
                 if visibleChats.isEmpty {
                     emptyState.padding(.horizontal, 28).padding(.vertical, 64).listRowInsets(EdgeInsets()).listRowSeparator(.hidden)
                 } else {
@@ -324,6 +342,9 @@ struct ChatListScreen: View {
                             Button { changeChat(chat, pinned: !chat.isPinned) } label: {
                                 Label(chat.isPinned ? "取消置顶" : "置顶", systemImage: chat.isPinned ? "pin.slash" : "pin")
                             }.tint(ChatTheme.actionFill).disabled(store.chatActionID != nil)
+                            Button { changeArchive(chat, archived: !chat.isArchived) } label: {
+                                Label(chat.isArchived ? "移出归档" : "归档", systemImage: chat.isArchived ? "archivebox.fill" : "archivebox")
+                            }.tint(.gray).disabled(store.chatActionID != nil)
                         }
                     }
                 }
@@ -343,6 +364,14 @@ struct ChatListScreen: View {
                   identity != nil, identity == store.auth?.contentIdentity else { return }
             if let pinned = pinned { _ = await store.setPinned(chat, pinned: pinned) }
             else { _ = await store.deleteChatMessages(chat) }
+        }
+    }
+    private func changeArchive(_ chat: Chat, archived: Bool) {
+        let lifecycle = viewLifecycle, identity = store.auth?.contentIdentity
+        Task {
+            guard viewIsActive, lifecycle == viewLifecycle, scenePhase == .active,
+                  identity != nil, identity == store.auth?.contentIdentity else { return }
+            _ = await store.setArchived(chat, archived: archived)
         }
     }
     @ViewBuilder private var emptyState: some View {
@@ -369,12 +398,14 @@ struct ChatListScreen: View {
         case .people: return "没有私聊会话"
         case .groups: return "没有群组会话"
         case .channels: return "没有频道会话"
+        case .archive: return "没有归档会话"
         case .all: break
         }
         return store.errorMessage != nil ? "暂时无法加载会话" : "还没有会话"
     }
     private var emptyDetail: String {
         if listFilter == .unread { return "当前会话没有未读消息。" }
+        if listFilter == .archive { return "左滑会话即可归档，归档后仍可在这里查看。" }
         if listFilter != .all { return "当前没有这一类会话。" }
         if store.errorMessage != nil { return "检查网络后重试，已有账号状态会保留。" }
         if store.auth?.licenseKind == .timed {
@@ -952,6 +983,7 @@ struct ChatScreen: View {
     @State private var community: Community?
     @State private var attachment: AttachmentSource?
     @State private var showMedia = false
+    @State private var showPollComposer = false
     @State private var openedMedia: Message?
     @State private var plan: MessagePlan?
     @State private var editing: Message?
@@ -1170,7 +1202,7 @@ struct ChatScreen: View {
             if $0 == .background {
                 viewIsActive = false; visibleLifecycle = UUID(); showingProfile = false
                 endSelection(); plan = nil; deleting = []; deletePrompt = false
-                attachment = nil; openedMedia = nil; showMedia = false
+                attachment = nil; openedMedia = nil; showMedia = false; showPollComposer = false
                 clearDraft(); store.replaceVisible([])
             } else if $0 == .active {
                 viewIsActive = true
@@ -1794,6 +1826,7 @@ struct AccountScreen: View {
     @State private var confirmInstall = false
     @State private var pendingInstallURL: URL?
     @State private var confirmLogout = false
+    @State private var showBlockedContacts = false
     @State private var checkingUpdate = false
     @State private var key = ""
     @State private var renewalKey = ""
@@ -1928,6 +1961,14 @@ struct AccountScreen: View {
                 Label("账号会话由服务器托管", systemImage: "server.rack").font(.subheadline)
                 Text("消息经服务器转发。退出登录后，本机聊天内容与登录凭据会被清除。").font(.footnote).foregroundColor(.secondary)
             } header: { Text("隐私与会话") }
+            if store.auth?.canChat == true && store.auth?.licenseKind == .exclusive {
+                Section {
+                    Button { showBlockedContacts = true } label: {
+                        Label("黑名单", systemImage: "person.crop.circle.badge.xmark")
+                            .frame(minHeight: 36)
+                    }
+                } header: { Text("联系人") }
+            }
             if store.errorMessage != nil { Section { ErrorNotice().listRowInsets(EdgeInsets()) } }
             Section {
                 Button("退出登录", role: .destructive) { confirmLogout = true }.frame(maxWidth: .infinity, minHeight: 36)
@@ -1969,6 +2010,9 @@ struct AccountScreen: View {
                 await checkTelegramUsernameInput()
             }
             .interactiveDismissDisabled()
+        }
+        .sheet(isPresented: $showBlockedContacts) {
+            BlockedContactsScreen().environmentObject(store)
         }
         .alert("打开签名安装页面？", isPresented: $confirmInstall) {
             Button("取消", role: .cancel) { pendingInstallURL = nil }
@@ -2128,6 +2172,105 @@ struct AccountScreen: View {
     }
 }
 
+private struct BlockedContactsScreen: View {
+    @EnvironmentObject private var store: SessionStore
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var people: [Contact] = []
+    @State private var nextOffset: Int? = 0
+    @State private var loading = false
+    @State private var error: String?
+    @State private var loadRequest: UUID?
+    @State private var selected: Contact?
+
+    var body: some View {
+        AppNavigation {
+            List {
+                if people.isEmpty && !loading && error == nil {
+                    Text("黑名单为空").foregroundColor(.secondary)
+                }
+                ForEach(people) { person in
+                    HStack(spacing: 12) {
+                        Avatar(title: person.display_name, size: 42)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(person.display_name).font(.body.weight(.medium))
+                            if let name = person.username { Text("@" + name).font(.footnote).foregroundColor(.secondary) }
+                        }
+                        Spacer()
+                        Button("解除拉黑") { selected = person }
+                            .disabled(store.contactActionID != nil)
+                    }.frame(minHeight: 50)
+                }
+                if nextOffset != nil {
+                    Button(loading ? "正在加载…" : "加载更多") { Task { await loadPage() } }
+                        .disabled(loading).frame(maxWidth: .infinity, minHeight: 44)
+                }
+                if let error {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(error).font(.footnote).foregroundColor(.red)
+                        Button("重试") { Task { await loadPage() } }.disabled(loading)
+                    }
+                }
+            }
+            .navigationTitle("黑名单")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .navigationBarTrailing) { Button("完成") { dismiss() } } }
+        }
+        .tint(ChatTheme.accent)
+        .confirmationDialog("解除对「\(selected?.display_name ?? "")」的拉黑？",
+                            isPresented: Binding(get: { selected != nil }, set: { if !$0 { selected = nil } }),
+                            titleVisibility: .visible) {
+            Button("解除拉黑") { if let person = selected { unblock(person) }; selected = nil }
+            Button("取消", role: .cancel) { selected = nil }
+        }
+        .task { await loadPage() }
+        .onChange(of: store.auth?.contentIdentity) { _ in reset(); dismiss() }
+        .onChange(of: scenePhase) { if $0 != .active { reset(); dismiss() } }
+        .onDisappear { reset() }
+    }
+
+    private func loadPage() async {
+        guard !loading, let offset = nextOffset,
+              scenePhase == .active, store.auth?.licenseKind == .exclusive,
+              let identity = store.auth?.contentIdentity else { return }
+        let request = UUID(); loadRequest = request; loading = true; error = nil
+        defer { if loadRequest == request { loading = false; loadRequest = nil } }
+        do {
+            let reply = try await store.blockedContactsPage(offset: offset)
+            guard loadRequest == request, scenePhase == .active,
+                  identity == store.auth?.contentIdentity else { return }
+            let seen = Set(people.map(\.id))
+            people.append(contentsOf: reply.contacts.filter { !seen.contains($0.id) })
+            nextOffset = reply.next_offset
+        } catch {
+            guard loadRequest == request, scenePhase == .active,
+                  identity == store.auth?.contentIdentity,
+                  !(error is CancellationError) else { return }
+            self.error = error.localizedDescription
+        }
+    }
+    private func unblock(_ person: Contact) {
+        guard let identity = store.auth?.contentIdentity,
+              people.contains(where: { $0.id == person.id }) else { return }
+        error = nil
+        Task { @MainActor in
+            do {
+                try await store.setContactBlocked(person.id, blocked: false)
+                guard identity == store.auth?.contentIdentity else { return }
+                people.removeAll { $0.id == person.id }
+            } catch {
+                guard identity == store.auth?.contentIdentity,
+                      !(error is CancellationError) else { return }
+                self.error = error.localizedDescription
+            }
+        }
+    }
+    private func reset() {
+        loadRequest = nil; loading = false; people = []
+        nextOffset = 0; error = nil; selected = nil
+    }
+}
+
 private struct SettingsIcon: View {
     let symbol: String
     let color: Color
@@ -2191,6 +2334,11 @@ private struct PersonProfileScreen: View {
     @State private var error: String?
     @State private var attempt = UUID()
     @State private var confirmAdd = false
+    @State private var confirmRemove = false
+    @State private var confirmBlock = false
+    @State private var confirmUnblock = false
+    @State private var contactOperationError: String?
+    @State private var blockedOverride: Bool?
     private var title: String { profile?.user.display_name ?? name }
 
     var body: some View {
@@ -2225,18 +2373,89 @@ private struct PersonProfileScreen: View {
                         ProgressView("正在加载资料…")
                     }
                     actions
+                    contactManagement
                 }.frame(maxWidth: 460).padding(24).frame(maxWidth: .infinity)
             }.background(ChatTheme.canvas.ignoresSafeArea())
                 .navigationTitle("个人资料").navigationBarTitleDisplayMode(.inline)
                 .toolbar { ToolbarItem(placement: .navigationBarTrailing) {
-                    Button("完成") { dismiss() }.disabled(store.addingContact)
+                    Button("完成") { dismiss() }.disabled(store.addingContact || store.contactActionID != nil)
                 } }
-        }.tint(ChatTheme.accent).interactiveDismissDisabled(store.addingContact)
+        }.tint(ChatTheme.accent).interactiveDismissDisabled(store.addingContact || store.contactActionID != nil)
         .telegramLinks { dismiss() }
+        .confirmationDialog("从好友中移除「\(title)」？", isPresented: $confirmRemove, titleVisibility: .visible) {
+            Button("移除好友", role: .destructive) { removeFriend() }
+            Button("取消", role: .cancel) { }
+        }
+        .confirmationDialog("拉黑「\(title)」？", isPresented: $confirmBlock, titleVisibility: .visible) {
+            Button("拉黑用户", role: .destructive) { changeBlock(true) }
+            Button("取消", role: .cancel) { }
+        }
+        .confirmationDialog("解除对「\(title)」的拉黑？", isPresented: $confirmUnblock, titleVisibility: .visible) {
+            Button("解除拉黑") { changeBlock(false) }
+            Button("取消", role: .cancel) { }
+        }
         .task(id: attempt) { await load() }
         .onChange(of: scenePhase) { if $0 == .background { close() } }
         .onChange(of: store.auth?.contentIdentity) { _ in close() }
         .onChange(of: store.phase) { if $0 != .ready { close() } }
+    }
+    @ViewBuilder private var contactManagement: some View {
+        if let person = profile?.user,
+           let friend = store.contacts.first(where: { $0.id == person.id }) {
+            VStack(spacing: 8) {
+                if store.auth?.licenseKind == .exclusive, person.blocked != nil {
+                    Button((blockedOverride ?? (person.blocked == true)) ? "解除拉黑" : "拉黑用户") {
+                        if blockedOverride ?? (person.blocked == true) { confirmUnblock = true }
+                        else { confirmBlock = true }
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .disabled(store.contactActionID != nil)
+                }
+                Button("移除好友", role: .destructive) { confirmRemove = true }
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .disabled(store.contactActionID != nil || friend.id != person.id)
+                if store.contactActionID == person.id { ProgressView("正在更新 Telegram 联系人…") }
+                if let contactOperationError {
+                    Text(contactOperationError).font(.footnote).foregroundColor(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(14)
+            .background(ChatTheme.surface, in: RoundedRectangle(cornerRadius: 18))
+        }
+    }
+    private func removeFriend() {
+        guard let person = profile?.user,
+              let friend = store.contacts.first(where: { $0.id == person.id }),
+              let identity = store.auth?.contentIdentity else { return }
+        contactOperationError = nil
+        Task { @MainActor in
+            do {
+                try await store.removeContact(friend)
+                guard identity == store.auth?.contentIdentity else { return }
+                dismiss()
+            } catch {
+                guard identity == store.auth?.contentIdentity,
+                      !(error is CancellationError) else { return }
+                contactOperationError = error.localizedDescription
+            }
+        }
+    }
+    private func changeBlock(_ blocked: Bool) {
+        guard let person = profile?.user, store.auth?.licenseKind == .exclusive,
+              let identity = store.auth?.contentIdentity else { return }
+        contactOperationError = nil
+        Task { @MainActor in
+            do {
+                try await store.setContactBlocked(person.id, blocked: blocked)
+                guard identity == store.auth?.contentIdentity else { return }
+                blockedOverride = blocked
+            } catch {
+                guard identity == store.auth?.contentIdentity,
+                      !(error is CancellationError) else { return }
+                contactOperationError = error.localizedDescription
+            }
+        }
     }
     @ViewBuilder private var actions: some View {
         if let openChat = openChat {
@@ -2312,6 +2531,7 @@ private struct PersonProfileScreen: View {
             let result = try await store.profile(source)
             guard !Task.isCancelled, identity == store.auth?.contentIdentity else { return }
             profile = result
+            blockedOverride = nil
             photo = result.avatar.flatMap { Data(base64Encoded: $0) }.flatMap { UIImage(data: $0) }
             switch source {
             case .member, .handle: await store.refreshContacts()
@@ -2323,7 +2543,9 @@ private struct PersonProfileScreen: View {
         }
     }
     private func close() {
-        profile = nil; photo = nil; confirmAdd = false; error = nil
+        profile = nil; photo = nil; confirmAdd = false; confirmRemove = false
+        confirmBlock = false; confirmUnblock = false; error = nil
+        contactOperationError = nil; blockedOverride = nil
         dismiss()
     }
 }
@@ -2508,7 +2730,8 @@ private extension ChatScreen {
 private enum RichContent {
     static let actionable = try! NSRegularExpression(
         pattern: #"(?i)(?:https?://|tg://|(?<![\w.])(?:t\.me|telegram\.me)/)[^\s<>"，。！？、；：（）【】]+|(?<![\w.])@[a-z][a-z0-9_]{0,31}\b"#)
-    static func build(_ text: String, _ entities: [RichEntity]?, chat: String? = nil) -> AttributedString {
+    static func build(_ text: String, _ entities: [RichEntity]?, chat: String? = nil,
+                      artwork: [String: UIImage] = [:]) -> AttributedString {
         let styled = NSMutableAttributedString(string: text)
         let raw = text as NSString
         let full = NSRange(location: 0, length: raw.length)
@@ -2552,16 +2775,99 @@ private enum RichContent {
             default: break
             }
         }
+        // Replace from the end so Telegram's original UTF-16 entity offsets
+        // remain valid for earlier custom emoji in the same message.
+        let size = UIFont.preferredFont(forTextStyle: .body).pointSize * 1.16
+        for entity in (entities ?? []).filter({ $0.type == "custom_emoji" })
+                .sorted(by: { $0.offset > $1.offset }) {
+            guard let id = entity.sticker_id, let image = artwork[id], entity.offset >= 0,
+                  entity.length > 0, entity.offset <= raw.length,
+                  entity.length <= raw.length - entity.offset else { continue }
+            let range = NSRange(location: entity.offset, length: entity.length)
+            guard Range(range, in: text) != nil else { continue }
+            let attachment = NSTextAttachment()
+            attachment.image = image
+            attachment.bounds = CGRect(x: 0, y: -size * 0.16, width: size, height: size)
+            styled.replaceCharacters(in: range, with: NSAttributedString(attachment: attachment))
+        }
         return (try? AttributedString(styled, including: \.uiKit)) ?? AttributedString(text)
     }
 }
 
+private enum CustomEmojiFrame {
+    // A TGS custom emoji cannot animate inside SwiftUI Text. Render one bounded
+    // Lottie frame, and retain the Unicode character if decoding has no pixels.
+    @MainActor static func image(from artwork: CustomEmojiArtwork) -> UIImage? {
+        if !artwork.animated { return UIImage(data: artwork.data) }
+        guard artwork.data.count <= 128 * 1024,
+              let animation = try? LottieAnimation.from(data: artwork.data) else { return nil }
+        let side: CGFloat = 64
+        let view = LottieAnimationView(animation: animation,
+                                       configuration: LottieConfiguration(renderingEngine: .mainThread))
+        view.frame = CGRect(x: 0, y: 0, width: side, height: side)
+        view.contentMode = .scaleAspectFit
+        view.currentProgress = 0.5
+        view.layoutIfNeeded()
+        view.forceDisplayUpdate()
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = false
+        let image = UIGraphicsImageRenderer(size: view.bounds.size, format: format).image { context in
+            view.layer.render(in: context.cgContext)
+        }
+        guard let cgImage = image.cgImage else { return nil }
+        let width = cgImage.width, height = cgImage.height
+        var pixels = [UInt8](repeating: 0, count: width * height * 4)
+        let hasArtwork = pixels.withUnsafeMutableBytes { buffer -> Bool in
+            guard let context = CGContext(data: buffer.baseAddress, width: width, height: height,
+                                          bitsPerComponent: 8, bytesPerRow: width * 4,
+                                          space: CGColorSpaceCreateDeviceRGB(),
+                                          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue |
+                                              CGBitmapInfo.byteOrder32Big.rawValue) else { return false }
+            context.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+            return stride(from: 3, to: buffer.count, by: 4).contains { buffer[$0] > 8 }
+        }
+        return hasArtwork ? image : nil
+    }
+}
+
 private struct RichMessageText: View {
+    @EnvironmentObject private var store: SessionStore
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.colorScheme) private var colorScheme
     let message: Message
+    @State private var artwork: [String: UIImage] = [:]
+    private var customIDs: [String] {
+        Array(Set((message.entities ?? []).filter { $0.type == "custom_emoji" }
+            .compactMap(\.sticker_id))).sorted()
+    }
+    private var requestKey: String {
+        (store.auth?.contentIdentity?.scope ?? "") + ":" + message.chat_id + ":" + message.id +
+            ":" + String(describing: colorScheme) + ":" + String(describing: scenePhase) +
+            ":" + customIDs.joined(separator: ",")
+    }
     var body: some View {
-        Text(RichContent.build(message.text, message.entities, chat: message.chat_id))
+        Text(RichContent.build(message.text, message.entities, chat: message.chat_id, artwork: artwork))
             .font(.body).textSelection(.enabled).multilineTextAlignment(.leading)
             .fixedSize(horizontal: false, vertical: true).tint(ChatTheme.accent)
+            .task(id: requestKey) {
+                artwork = [:]
+                guard scenePhase == .active, let identity = store.auth?.contentIdentity,
+                      store.phase == .ready, store.auth?.canChat == true else { return }
+                for id in customIDs.prefix(8) {
+                    guard !Task.isCancelled else { return }
+                    do {
+                        guard let result = try await store.customEmojiArtwork(id), !Task.isCancelled,
+                              let image = CustomEmojiFrame.image(from: result), !Task.isCancelled,
+                              scenePhase == .active, identity == store.auth?.contentIdentity else { continue }
+                        artwork[id] = result.repaint
+                            ? image.withTintColor(UIColor.label, renderingMode: .alwaysOriginal) : image
+                    } catch { continue } // Keep the original Unicode emoji when artwork is unavailable.
+                }
+            }
+            .onChange(of: scenePhase) { if $0 == .background { artwork = [:] } }
+            .onChange(of: store.auth?.contentIdentity) { _ in artwork = [:] }
+            .onDisappear { artwork = [:] }
     }
 }
 
@@ -3760,7 +4066,7 @@ private struct MessagePlan: Identifiable {
 private extension ChatScreen {
     var coveringMessages: Bool {
         showingProfile || groupProfile || memberProfile != nil || quoteID != nil || showMedia ||
-        openedMedia != nil || attachment != nil || plan != nil || reacting != nil || deletePrompt
+        openedMedia != nil || attachment != nil || showPollComposer || plan != nil || reacting != nil || deletePrompt
     }
     func pauseReading() {
         composerFocused = false; showingStickers = false
@@ -3772,6 +4078,11 @@ private extension ChatScreen {
             Button { attach(.camera) } label: { Label("拍照", systemImage: "camera") }
             Button { attach(.document) } label: { Label("文件", systemImage: "doc") }
             Button { attach(.voice) } label: { Label("语音消息", systemImage: "mic") }
+            if !isPrivateChat {
+                Button { pauseReading(); showPollComposer = true } label: {
+                    Label("投票", systemImage: "chart.bar.xaxis")
+                }
+            }
         } label: {
             Image(systemName: "paperclip").font(.system(size: 22)).frame(width: 38, height: 44)
         }.accessibilityLabel("发送附件").disabled(!canCompose)
@@ -3998,6 +4309,9 @@ private extension ChatScreen {
                     replying = nil
                 }
             }
+            .sheet(isPresented: $showPollComposer, onDismiss: resumeReading) {
+                PollComposerScreen(chat: chat)
+            }
             .sheet(item: $plan, onDismiss: {
                 resumeReading()
                 if let id = bookmarkedJump { bookmarkedJump = nil; jump(id) }
@@ -4020,6 +4334,129 @@ private extension ChatScreen {
             } message: { Text(operationNotice ?? "") }
             .onChange(of: reacting?.id) { if $0 == nil { resumeReading() } }
             .onChange(of: deletePrompt) { if !$0 { resumeReading() } }
+    }
+}
+
+private struct PollDraftOption: Identifiable {
+    let id = UUID()
+    var text = ""
+}
+
+private struct PollComposerScreen: View {
+    @EnvironmentObject private var store: SessionStore
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
+    let chat: Chat
+    @State private var question = ""
+    @State private var options = [PollDraftOption(), PollDraftOption()]
+    @State private var anonymous = true
+    @State private var multiple = false
+    @State private var sending = false
+    @State private var notice: String?
+    @State private var requestID = UUID()
+    private var identity: ContentIdentity? { store.auth?.contentIdentity }
+    private var preparedQuestion: String { question.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var preparedOptions: [String] {
+        options.map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) }
+    }
+    private var valid: Bool {
+        let choices = preparedOptions
+        return !preparedQuestion.isEmpty && preparedQuestion.utf16.count <= 255 &&
+            (2...10).contains(choices.count) && choices.allSatisfy { !$0.isEmpty && $0.utf16.count <= 100 } &&
+            Set(choices.map { $0.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current) }).count == choices.count
+    }
+    var body: some View {
+        AppNavigation {
+            Form {
+                Section("问题") {
+                    ZStack(alignment: .topLeading) {
+                        TextEditor(text: $question).frame(minHeight: 80)
+                            .accessibilityIdentifier("poll.question")
+                        if question.isEmpty {
+                            Text("输入投票问题").foregroundColor(.secondary)
+                                .padding(.horizontal, 5).padding(.vertical, 8)
+                                .allowsHitTesting(false)
+                        }
+                    }
+                    Text("\(question.utf16.count) / 255").font(.caption).foregroundColor(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .trailing)
+                }
+                Section("选项") {
+                    ForEach($options) { $option in
+                        HStack(spacing: 8) {
+                            TextField("投票选项", text: $option.text)
+                                .accessibilityIdentifier("poll.option")
+                            if options.count > 2 {
+                                Button(role: .destructive) { options.removeAll { $0.id == option.id } } label: {
+                                    Image(systemName: "minus.circle.fill")
+                                }.accessibilityLabel("删除选项")
+                            }
+                        }
+                    }
+                    if options.count < 10 {
+                        Button { options.append(PollDraftOption()) } label: {
+                            Label("添加选项", systemImage: "plus.circle")
+                        }
+                    }
+                }
+                Section("设置") {
+                    Toggle("匿名投票", isOn: $anonymous).disabled(chat.isChannel)
+                    Toggle("允许多选", isOn: $multiple)
+                    if chat.isChannel {
+                        Text("频道投票须匿名。")
+                            .font(.footnote).foregroundColor(.secondary)
+                    }
+                }
+                if let notice {
+                    Section { Text(notice).font(.footnote).foregroundColor(.red) }
+                }
+            }.disabled(sending)
+            .navigationTitle("创建投票").navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button("取消") { dismiss() }.disabled(sending)
+                }
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("发送") { submit() }.disabled(!valid || sending || !authorized)
+                }
+            }
+        }
+        .interactiveDismissDisabled(sending)
+        .onChange(of: question) { _ in requestID = UUID(); notice = nil }
+        .onChange(of: options.map { $0.text }) { _ in requestID = UUID(); notice = nil }
+        .onChange(of: anonymous) { _ in requestID = UUID() }
+        .onChange(of: multiple) { _ in requestID = UUID() }
+        .onChange(of: scenePhase) { if $0 == .background { dismiss() } }
+        .onChange(of: store.auth?.contentIdentity) { _ in dismiss() }
+    }
+    private var authorized: Bool {
+        scenePhase == .active && store.phase == .ready && identity != nil &&
+            store.chat?.id == chat.id && store.chat?.canCompose == true &&
+            (chat.isGroup || chat.isChannel)
+    }
+    private func submit() {
+        guard valid, authorized, !sending else { return }
+        let originalIdentity = identity
+        let pollQuestion = preparedQuestion
+        let pollOptions = preparedOptions
+        let pollAnonymous = chat.isChannel || anonymous
+        let pollMultiple = multiple
+        let pollRequestID = requestID
+        sending = true; notice = nil
+        Task { @MainActor in
+            defer { sending = false }
+            do {
+                _ = try await store.createPoll(chatID: chat.id, question: pollQuestion,
+                                               options: pollOptions,
+                                               anonymous: pollAnonymous,
+                                               multiple: pollMultiple, requestID: pollRequestID)
+                guard originalIdentity == identity else { return }
+                dismiss()
+            } catch {
+                guard originalIdentity == identity else { return }
+                notice = error.localizedDescription
+            }
+        }
     }
 }
 
@@ -4259,6 +4696,12 @@ private struct MessageMediaView: View {
     @State private var thumbnailIdentity: ContentIdentity?
     @State private var placeholder = true
     @State private var focused: Message?
+    @State private var selectedPollOptions: Set<Int> = []
+    @State private var pollWorking = false
+    @State private var pollError: String?
+    private var chosenPollOptionIDs: [Int] {
+        message.media?.poll_options?.filter { $0.is_chosen }.map { $0.id } ?? []
+    }
     private var safeThumbnail: UIImage? {
         guard scenePhase == .active, store.phase == .ready, store.auth?.canChat == true,
               thumbnailIdentity != nil, message.media?.spoiler != true,
@@ -4294,7 +4737,13 @@ private struct MessageMediaView: View {
             placeholder = false
         }
         .sheet(item: $focused) { MediaFocusViewer(message: $0, inChat: false) }
-        .onChange(of: store.auth?.contentIdentity) { _ in focused = nil; thumbnail = nil; thumbnailIdentity = nil }
+        .onAppear { selectedPollOptions = Set(chosenPollOptionIDs) }
+        .onChange(of: chosenPollOptionIDs) { selectedPollOptions = Set($0) }
+        .onChange(of: message.id) { _ in selectedPollOptions = Set(chosenPollOptionIDs); pollError = nil }
+        .onChange(of: store.auth?.contentIdentity) { _ in
+            focused = nil; thumbnail = nil; thumbnailIdentity = nil
+            selectedPollOptions = []; pollError = nil
+        }
         .onChange(of: scenePhase) { if $0 == .background { focused = nil; thumbnail = nil } }
         .onDisappear { thumbnail = nil; thumbnailKey = nil; thumbnailIdentity = nil }
     }
@@ -4377,9 +4826,13 @@ private struct MessageMediaView: View {
                     }
                 }.frame(maxWidth: .infinity, alignment: .leading)
             }
-            ForEach(Array((media.options ?? []).enumerated()), id: \.offset) { _, option in
-                Text(option).font(.footnote).frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(8).background(ChatTheme.accent.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+            if media.kind == "poll", let choices = media.poll_options, !choices.isEmpty {
+                pollChoices(media, choices)
+            } else {
+                ForEach(Array((media.options ?? []).enumerated()), id: \.offset) { _, option in
+                    Text(option).font(.footnote).frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(8).background(ChatTheme.accent.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+                }
             }
             if let text = media.url, let url = URL(string: text), let domain = url.host,
                ["https","http"].contains(url.scheme?.lowercased() ?? ""), url.user == nil, url.password == nil {
@@ -4399,6 +4852,81 @@ private struct MessageMediaView: View {
                 Text(MediaDisplay.status(media)).font(.footnote).foregroundColor(.secondary)
             }
         }.padding(10).background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 13))
+    }
+
+    private var canVoteHere: Bool {
+        scenePhase == .active && store.phase == .ready && store.auth?.canChat == true &&
+            store.chat?.id == message.chat_id && store.messages.contains {
+                $0.id == message.id && $0.media?.kind == "poll"
+            }
+    }
+
+    @ViewBuilder private func pollChoices(_ media: MessageMedia, _ choices: [PollOption]) -> some View {
+        ForEach(choices) { choice in
+            Button {
+                if media.poll_multiple == true {
+                    if selectedPollOptions.contains(choice.id) { selectedPollOptions.remove(choice.id) }
+                    else { selectedPollOptions.insert(choice.id) }
+                } else {
+                    selectedPollOptions = [choice.id]
+                    submitVote([choice.id])
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: selectedPollOptions.contains(choice.id)
+                          ? "checkmark.circle.fill" : "circle")
+                        .foregroundColor(ChatTheme.accent)
+                    Text(choice.text).multilineTextAlignment(.leading)
+                    Spacer(minLength: 4)
+                    if let percent = choice.percentage {
+                        Text("\(percent)%").foregroundColor(.secondary).monospacedDigit()
+                    }
+                }
+                .font(.footnote)
+                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                .padding(.horizontal, 8)
+                .background(ChatTheme.accent.opacity(choice.is_chosen ? 0.17 : 0.08),
+                            in: RoundedRectangle(cornerRadius: 8))
+            }
+            .buttonStyle(.plain)
+            .disabled(media.poll_closed == true || !canVoteHere || pollWorking)
+            .accessibilityLabel("投票：\(choice.text)")
+        }
+        if media.poll_multiple == true && media.poll_closed != true && canVoteHere {
+            Button("提交投票") { submitVote(selectedPollOptions.sorted()) }
+                .disabled(selectedPollOptions.isEmpty || pollWorking)
+                .font(.footnote.weight(.semibold))
+                .frame(minHeight: 44)
+        }
+        if media.poll_quiz != true && media.poll_closed != true &&
+            !chosenPollOptionIDs.isEmpty && canVoteHere {
+            Button("撤销投票") { submitVote([]) }
+                .disabled(pollWorking)
+                .font(.footnote)
+                .frame(minHeight: 44)
+        }
+        if let pollError {
+            Text(pollError).font(.caption).foregroundColor(.red).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func submitVote(_ options: [Int]) {
+        guard canVoteHere, !pollWorking, message.media?.poll_closed != true else { return }
+        pollWorking = true; pollError = nil
+        let identity = store.auth?.contentIdentity
+        Task { @MainActor in
+            defer { pollWorking = false }
+            do {
+                _ = try await store.messageAction("vote", chatID: message.chat_id, messageID: message.id,
+                                                  options: ["option_ids": options])
+                guard identity == store.auth?.contentIdentity else { return }
+                await store.refreshCurrentChat()
+            } catch {
+                guard identity == store.auth?.contentIdentity else { return }
+                pollError = error.localizedDescription
+                await store.refreshCurrentChat()
+            }
+        }
     }
 }
 

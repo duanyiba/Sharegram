@@ -2,11 +2,11 @@ import Foundation
 
 /// Deployment configuration is compiled into the app, never restored from user preferences.
 enum AppEndpoint {
-    static let address = "http://203.91.74.14:9979"
+    static let address = "https://203.91.74.14:9979"
 
     static func url() throws -> URL {
         guard let parts = URLComponents(string: address),
-              let scheme = parts.scheme?.lowercased(), ["http", "https"].contains(scheme),
+              parts.scheme?.lowercased() == "https",
               let host = parts.host, !host.isEmpty,
               parts.user == nil, parts.password == nil, parts.query == nil, parts.fragment == nil,
               let value = parts.url else {
@@ -172,6 +172,7 @@ struct Chat: Decodable, Identifiable {
     let last_message: String
     let unread_count: Int
     var is_pinned: Bool?
+    var is_archived: Bool? = nil
     var is_channel: Bool? = nil
     var is_group: Bool? = nil
     var can_send: Bool? = nil
@@ -181,6 +182,7 @@ struct Chat: Decodable, Identifiable {
     // details endpoint. A chat-list preview alone cannot grant posting.
     var canCompose: Bool { isChannel ? can_send == true : can_send != false }
     var isPinned: Bool { is_pinned == true }
+    var isArchived: Bool { is_archived == true }
     init(id: String, title: String, last_message: String, unread_count: Int, is_pinned: Bool? = nil) {
         self.id = id; self.title = title; self.last_message = last_message
         self.unread_count = unread_count; self.is_pinned = is_pinned
@@ -230,6 +232,7 @@ struct RichEntity: Decodable {
     var type: String? = nil
     var url: String? = nil
     var user_id: String? = nil
+    var sticker_id: String? = nil
 }
 struct TelegramInvite: Decodable {
     let title: String
@@ -289,6 +292,10 @@ struct MessageMedia: Decodable {
     var mini_preview: String? = nil
     let file: String?
     let options: [String]?
+    let poll_options: [PollOption]?
+    let poll_closed: Bool?
+    let poll_multiple: Bool?
+    let poll_quiz: Bool?
     let protected: Bool?
     let spoiler: Bool?
     let has_text: Bool?
@@ -296,12 +303,22 @@ struct MessageMedia: Decodable {
     init(kind: String, title: String = "", detail: String? = nil, url: String? = nil,
          size: Int? = nil, filename: String? = nil, duration: Int? = nil,
          preview: String? = nil, mini_preview: String? = nil, file: String? = nil, options: [String]? = nil,
+         poll_options: [PollOption]? = nil, poll_closed: Bool? = nil,
+         poll_multiple: Bool? = nil, poll_quiz: Bool? = nil,
          protected: Bool? = nil, spoiler: Bool? = nil, has_text: Bool? = nil) {
         self.kind = kind; self.title = title; self.detail = detail; self.url = url
         self.size = size; self.filename = filename; self.duration = duration
         self.preview = preview; self.mini_preview = mini_preview; self.file = file; self.options = options
+        self.poll_options = poll_options; self.poll_closed = poll_closed
+        self.poll_multiple = poll_multiple; self.poll_quiz = poll_quiz
         self.protected = protected; self.spoiler = spoiler; self.has_text = has_text
     }
+}
+struct PollOption: Decodable, Identifiable {
+    let id: Int
+    let text: String
+    let is_chosen: Bool
+    let percentage: Int?
 }
 /// The id is stable across retries of this exact file, caption and reply.
 struct OutgoingAttachment: Identifiable {
@@ -336,6 +353,7 @@ struct ActionResult: Decodable {
     let ids: [String]?
     let chat: Chat?
     let pending: Bool?
+    let message_id: String?
 }
 struct ChunkResult: Decodable { let ok: Bool; let next_offset: Int }
 struct MediaRangeReply: Decodable {
@@ -356,7 +374,11 @@ struct StickerReply: Decodable {
     let stickers: [Sticker]
     let sources: [String]?
 }
-struct StickerImageReply: Decodable { let image: String? }
+struct StickerImageReply: Decodable {
+    let image: String?
+    var animated: Bool? = nil
+    var repaint: Bool? = nil
+}
 struct AvatarReply: Decodable { let avatar: String? }
 struct ProfileReply: Decodable {
     let user: Contact
@@ -397,9 +419,14 @@ struct Contact: Decodable, Identifiable {
     let username: String?
     var status: String? = nil
     var online: Bool? = nil
+    var blocked: Bool? = nil
     var handle: String { username.map { "@" + $0 } ?? display_name }
 }
 struct ContactsReply: Decodable { let contacts: [Contact] }
+struct BlockedContactsReply: Decodable {
+    let contacts: [Contact]
+    let next_offset: Int?
+}
 struct ContactAddReply: Decodable { let contact: Contact }
 struct ContactChatReply: Decodable { let chat: Chat }
 struct MessagesReply: Decodable { let messages: [Message]; let has_more: Bool }
