@@ -14,8 +14,10 @@ import CryptoKit
     @Published var jumpMessageID: String?
     private var previousChats: [Chat] = []
     @Published var hasMore = false
+    @Published var loadingOlderMessages = false
     @Published var loadingChats = false
     @Published var loadingMessages = false
+    @Published var availableStickerSources: Set<String> = ["public"]
     @Published var contacts: [Contact] = []
     @Published var loadingContacts = false
     @Published var contactsErrorMessage: String?
@@ -52,6 +54,8 @@ import CryptoKit
     private var deadline: TimeInterval?
     private var messageLimit = 50
     private var lastFullMessagesAt: TimeInterval = 0
+    private var lastOlderReconciliationAt: TimeInterval = 0
+    private var olderAuditCursor: Int64?
     private var lastCommunityAt: TimeInterval = 0
     private var pendingText: String?
     private var pendingID: String?
@@ -66,6 +70,8 @@ import CryptoKit
     private var resumeChatID: String?
     private var chatsRequest: UUID?
     private var messagesRequest: UUID?
+    private var queuedOlderPage = false
+    private var queuedManualRefresh = false
     private var chatSelection = UUID()
     private var contactsRequest: UUID?
     private var recentlyAddedContacts: [String: (contact: Contact, expiresAt: TimeInterval)] = [:]
@@ -108,6 +114,8 @@ import CryptoKit
         if !active {
             epoch += 1
             lastFullMessagesAt = 0
+            lastOlderReconciliationAt = 0
+            olderAuditCursor = nil
             lastCommunityAt = 0
             expiryTask?.cancel(); expiryTask = nil; expiryValidationRequest = nil
             cancelLicenseRenewal()
@@ -117,8 +125,10 @@ import CryptoKit
             clearContactContent()
             if let selected = chat { resumeChatID = selected.id }
             // Remove private content before a background/app-switcher snapshot.
-            chats = []; messages = []; chat = nil; visibleIDs = []; sentReadIDs = []
+            chats = []; messages = []; chat = nil; visibleIDs = []; sentReadIDs = []; hasMore = false
             chatsRequest = nil; messagesRequest = nil; loadingChats = false; loadingMessages = false
+            loadingOlderMessages = false; queuedOlderPage = false; queuedManualRefresh = false
+            availableStickerSources = ["public"]
             if token != nil { phase = .validating }
             return
         }
@@ -363,8 +373,12 @@ import CryptoKit
             clearContactContent()
             chats = []; messages = []; chat = nil; hasMore = false
             lastFullMessagesAt = 0
+            lastOlderReconciliationAt = 0
+            olderAuditCursor = nil
             lastCommunityAt = 0
             chatsRequest = nil; messagesRequest = nil; loadingChats = false; loadingMessages = false
+            loadingOlderMessages = false; queuedOlderPage = false; queuedManualRefresh = false
+            availableStickerSources = ["public"]
             visibleIDs = []; sentReadIDs = []
             pendingText = nil; pendingID = nil; pendingChatID = nil
             errorMessage = nil; installURL = nil; updateDescription = ""
@@ -397,11 +411,15 @@ import CryptoKit
             cancelChatAction()
             chats = []; messages = []; chat = nil; hasMore = false
             lastFullMessagesAt = 0
+            lastOlderReconciliationAt = 0
+            olderAuditCursor = nil
             lastCommunityAt = 0
             visibleIDs = []; sentReadIDs = []
             pendingText = nil; pendingID = nil; pendingChatID = nil
             resumeChatID = nil; chatsRequest = nil; messagesRequest = nil
             loadingChats = false; loadingMessages = false
+            loadingOlderMessages = false; queuedOlderPage = false; queuedManualRefresh = false
+            availableStickerSources = ["public"]
         }
         phase = nextPhase
     }
@@ -441,9 +459,12 @@ import CryptoKit
         clearSearch()
         chatSelection = UUID()
         resumeChatID = nil; messagesRequest = nil; loadingMessages = false; errorMessage = nil
+        loadingOlderMessages = false; queuedOlderPage = false; queuedManualRefresh = false; hasMore = false
         var initial = selected
         if initial.isChannel { initial.can_send = nil }
         chat = initial; messages = []; messageLimit = 50; lastFullMessagesAt = 0
+        lastOlderReconciliationAt = 0
+        olderAuditCursor = nil
         lastCommunityAt = 0
         visibleIDs = []; sentReadIDs = []
         Task { await refreshCurrentChat() }
@@ -453,8 +474,11 @@ import CryptoKit
         jumpMessageID = nil
         chatSelection = UUID()
         chat = nil; messages = []; lastFullMessagesAt = 0; lastCommunityAt = 0
+        lastOlderReconciliationAt = 0
+        olderAuditCursor = nil
         visibleIDs = []; sentReadIDs = []; resumeChatID = nil
         messagesRequest = nil; loadingMessages = false; hasMore = false; errorMessage = nil
+        loadingOlderMessages = false; queuedOlderPage = false; queuedManualRefresh = false
         Task { await refreshChats() }
     }
     func refreshChats(clearError: Bool = true) async {
@@ -474,9 +498,15 @@ import CryptoKit
         } catch { if requestEpoch == epoch { present(error) } }
     }
     func refreshCurrentChat() async {
+        guard phase == .ready, auth?.canChat == true, chat != nil else { return }
+        if loadingMessages { queuedManualRefresh = true; return }
         let requestEpoch = epoch, selectedID = chat?.id
+        let hadOlderPages = messages.count > messageLimit
         do {
             try await refreshMessages()
+            if hadOlderPages, requestEpoch == epoch, chat?.id == selectedID {
+                try await auditOlderPage()
+            }
             if requestEpoch == epoch && chat?.id == selectedID { errorMessage = nil }
         }
         catch { if requestEpoch == epoch && chat?.id == selectedID { present(error) } }
@@ -820,9 +850,39 @@ import CryptoKit
         errorMessage = error.localizedDescription
     }
     func loadMore() async {
-        guard phase == .ready, auth?.canChat == true, !loadingMessages else { return }
-        messageLimit = min(200, messageLimit + 50)
-        await refreshCurrentChat()
+        guard phase == .ready, auth?.canChat == true, hasMore,
+              let selected = chat, let cursor = messages.first?.id,
+              let boundary = Int64(cursor), boundary > 0,
+              let identity = auth?.contentIdentity else { return }
+        if loadingMessages {
+            // A tap during a live refresh is served once that refresh finishes.
+            // Repeated taps during an older-page request do not queue extra pages.
+            if !loadingOlderMessages { queuedOlderPage = true }
+            return
+        }
+        let requestID = UUID(), requestEpoch = epoch, selection = chatSelection
+        messagesRequest = requestID; loadingMessages = true; loadingOlderMessages = true
+        defer { finishMessageRequest(requestID, older: true) }
+        do {
+            let page: MessagesReply = try await authorized(try chatPath(selected.id)
+                + "/messages?before=\(cursor)&limit=50")
+            guard chat?.id == selected.id, messagesRequest == requestID, requestEpoch == epoch,
+                  selection == chatSelection, auth?.contentIdentity == identity,
+                  messages.first?.id == cursor else { return }
+            guard validMessagePage(page, chatID: selected.id, limit: 50, before: boundary) else {
+                // A repeated cursor must not make scroll-to-top retry indefinitely.
+                hasMore = false
+                throw APIError(status: 0, message: "历史消息分页没有前进，请刷新会话后重试。")
+            }
+            guard !page.messages.isEmpty else { hasMore = false; return }
+            messages = page.messages + messages
+            hasMore = page.has_more
+            errorMessage = nil
+        } catch {
+            guard chat?.id == selected.id, messagesRequest == requestID, requestEpoch == epoch,
+                  selection == chatSelection, auth?.contentIdentity == identity else { return }
+            present(error)
+        }
     }
     private func chatPath(_ id: String) throws -> String {
         guard id.range(of: "^-?[0-9]{1,16}$", options: .regularExpression) != nil else { throw APIError(status: 0, message: "会话标识无效。") }
@@ -831,6 +891,14 @@ import CryptoKit
     func pollCurrentChat() async throws {
         let recentFull = lastFullMessagesAt > 0 && ProcessInfo.processInfo.systemUptime - lastFullMessagesAt < 15
         try await refreshMessages(latestOnly: recentFull)
+        if !loadingMessages, messages.count > messageLimit,
+           ProcessInfo.processInfo.systemUptime - lastOlderReconciliationAt >= 60,
+           messages.first != nil {
+            // Revisit the loaded older pages so remote edits/deletions do not
+            // remain visible indefinitely after they leave the newest window.
+            lastOlderReconciliationAt = ProcessInfo.processInfo.systemUptime
+            try await auditOlderPage()
+        }
         guard let selected = chat, selected.isChannel, phase == .ready, auth?.canChat == true,
               ProcessInfo.processInfo.systemUptime - lastCommunityAt >= 15 else { return }
         let selection = chatSelection, requestEpoch = epoch, identity = auth?.contentIdentity
@@ -853,19 +921,12 @@ import CryptoKit
         let requestID = UUID(), requestEpoch = epoch, selection = chatSelection
         var limit = latestOnly ? min(50, messageLimit) : messageLimit
         messagesRequest = requestID; loadingMessages = true
-        defer { if messagesRequest == requestID { messagesRequest = nil; loadingMessages = false } }
+        defer { finishMessageRequest(requestID) }
         do {
         var result: MessagesReply = try await authorized(try chatPath(selected.id) + "/messages?limit=\(limit)")
         guard chat?.id == selected.id, messagesRequest == requestID, requestEpoch == epoch,
               selection == chatSelection, auth?.contentIdentity == identity else { return }
-        func validPage(_ page: MessagesReply, requestedLimit: Int) -> Bool {
-            let pageIDs = page.messages.compactMap { Int64($0.id) }
-            return page.messages.count <= requestedLimit && pageIDs.count == page.messages.count
-                && pageIDs.allSatisfy({ $0 > 0 })
-                && page.messages.allSatisfy({ $0.chat_id == selected.id })
-                && zip(pageIDs, pageIDs.dropFirst()).allSatisfy({ $0.0 < $0.1 })
-        }
-        guard validPage(result, requestedLimit: limit) else {
+        guard validMessagePage(result, chatID: selected.id, limit: limit) else {
             throw APIError(status: 0, message: "消息列表无法确认，请刷新后重试。")
         }
         var effectiveLatestOnly = latestOnly
@@ -878,22 +939,24 @@ import CryptoKit
             result = try await authorized(try chatPath(selected.id) + "/messages?limit=\(limit)")
             guard chat?.id == selected.id, messagesRequest == requestID, requestEpoch == epoch,
                   selection == chatSelection, auth?.contentIdentity == identity else { return }
-            guard validPage(result, requestedLimit: limit) else {
+            guard validMessagePage(result, chatID: selected.id, limit: limit) else {
                 throw APIError(status: 0, message: "消息列表无法确认，请刷新后重试。")
             }
             messageLimit = limit
             effectiveLatestOnly = false
         }
-        if effectiveLatestOnly, !messages.isEmpty, let first = result.messages.first.flatMap({ Int64($0.id) }) {
-            // The latest page is authoritative for its range. Keep only older
-            // loaded rows; a later full refresh also catches older deletions.
-            let older = messages.filter { (Int64($0.id) ?? 0) < first }
-            messages = Array((older + result.messages).suffix(messageLimit))
+        if let first = result.messages.first.flatMap({ Int64($0.id) }) {
+            // The fetched range is authoritative: edits replace old values and
+            // deleted messages disappear. Older pages remain available in memory.
+            // If even the widened 200-message page cannot meet the old window,
+            // restart at the newest page so the missing middle can be paged back.
+            let existingIDs = Set(messages.map(\.id))
+            let connected = messages.isEmpty || !Set(result.messages.map(\.id)).isDisjoint(with: existingIDs)
+            let older = connected ? messages.filter { (Int64($0.id) ?? 0) < first } : []
+            messages = older + result.messages
+            if older.isEmpty { hasMore = result.has_more }
         } else {
-            messages = result.messages
-        }
-        if !effectiveLatestOnly || messageLimit == 50 || messages.isEmpty {
-            hasMore = result.has_more && messageLimit < 200
+            messages = []; hasMore = false
         }
         if !effectiveLatestOnly { lastFullMessagesAt = ProcessInfo.processInfo.systemUptime }
         let currentIncoming = Set(messages.filter { !$0.outgoing }.map(\.id))
@@ -910,10 +973,71 @@ import CryptoKit
             throw error
         }
     }
+    private func validMessagePage(_ page: MessagesReply, chatID: String, limit: Int,
+                                  before: Int64? = nil) -> Bool {
+        let ids = page.messages.compactMap { Int64($0.id) }
+        return page.messages.count <= limit && ids.count == page.messages.count
+            && ids.allSatisfy { id in id > 0 && (before.map { id < $0 } ?? true) }
+            && page.messages.allSatisfy { $0.chat_id == chatID }
+            && zip(ids, ids.dropFirst()).allSatisfy { $0.0 < $0.1 }
+    }
+    private func auditOlderPage() async throws {
+        guard phase == .ready, auth?.canChat == true, let selected = chat,
+              let oldest = messages.first.flatMap({ Int64($0.id) }),
+              let newest = messages.last.flatMap({ Int64($0.id) }), oldest < newest,
+              let identity = auth?.contentIdentity, !loadingMessages else { return }
+        // One bounded request per audit. The cursor walks toward the oldest
+        // loaded page, then wraps to the newest. This avoids monopolizing the
+        // shared Telegram account while still revisiting every visible page.
+        let upper = (olderAuditCursor ?? 0) > oldest && (olderAuditCursor ?? 0) <= newest
+            ? olderAuditCursor! : newest
+        let requestID = UUID(), requestEpoch = epoch, selection = chatSelection
+        messagesRequest = requestID; loadingMessages = true
+        defer { finishMessageRequest(requestID) }
+        let page: MessagesReply = try await authorized(try chatPath(selected.id)
+            + "/messages?before=\(upper)&limit=200")
+        guard chat?.id == selected.id, messagesRequest == requestID, requestEpoch == epoch,
+              selection == chatSelection, auth?.contentIdentity == identity else { throw CancellationError() }
+        guard validMessagePage(page, chatID: selected.id, limit: 200, before: upper) else {
+            throw APIError(status: 0, message: "历史消息分页没有前进，请稍后重试。")
+        }
+        guard let first = page.messages.first.flatMap({ Int64($0.id) }) else {
+            messages.removeAll { (Int64($0.id) ?? 0) < upper }
+            hasMore = false; olderAuditCursor = nil
+            lastOlderReconciliationAt = ProcessInfo.processInfo.systemUptime
+            return
+        }
+        let lower = page.has_more ? max(oldest, first) : oldest
+        let retained = messages.filter { item in
+            let id = Int64(item.id) ?? 0
+            return id < lower || id >= upper
+        }
+        let replacement = page.messages.filter { (Int64($0.id) ?? 0) >= oldest }
+        messages = (retained + replacement).sorted { (Int64($0.id) ?? 0) < (Int64($1.id) ?? 0) }
+        if first <= oldest || !page.has_more {
+            hasMore = page.has_more || first < oldest
+            olderAuditCursor = nil
+        } else {
+            olderAuditCursor = first
+        }
+        lastOlderReconciliationAt = ProcessInfo.processInfo.systemUptime
+    }
     func setVisible(_ id: String, visible: Bool) {
         if visible { visibleIDs.insert(id) } else { visibleIDs.remove(id) }
     }
     func replaceVisible(_ ids: Set<String>) { visibleIDs = ids }
+    private func finishMessageRequest(_ id: UUID, older: Bool = false) {
+        guard messagesRequest == id else { return }
+        messagesRequest = nil; loadingMessages = false
+        if older { loadingOlderMessages = false }
+        if queuedManualRefresh {
+            queuedManualRefresh = false
+            Task { await self.refreshCurrentChat() }
+        } else if queuedOlderPage {
+            queuedOlderPage = false
+            Task { await self.loadMore() }
+        }
+    }
     func community(_ id: String) async throws -> Community {
         guard auth?.canUseCommunities == true, id.hasPrefix("-") else {
             throw APIError(status: 403, message: "此账号未开通群组或频道。")
@@ -1051,9 +1175,24 @@ import CryptoKit
         rememberAvatar(source, data)
         return data
     }
-    func loadStickers(animated: Bool = false) async throws -> [Sticker] {
-        let result: StickerReply = try await authorized("v1/stickers", method: "POST", body: animated ? ["kind":"animated"] : [:])
+    func loadStickers(animated: Bool = false, source: String = "public") async throws -> [Sticker] {
+        guard ["public", "installed", "recent", "favorite"].contains(source) else {
+            throw APIError(status: 400, message: "贴纸来源无效。")
+        }
+        let requestEpoch = epoch, identity = auth?.contentIdentity
+        var body: [String: Any] = [:]
+        if source != "public" { body["source"] = source }
+        if animated { body["kind"] = "animated" }
+        let result: StickerReply = try await authorized("v1/stickers", method: "POST", body: body)
         try Task.checkCancellation()
+        guard requestEpoch == epoch, identity == auth?.contentIdentity, phase == .ready else {
+            throw CancellationError()
+        }
+        if source == "public" {
+            availableStickerSources = Set((result.sources ?? []).filter {
+                ["installed", "recent", "favorite"].contains($0)
+            }).union(["public"])
+        }
         return uniqueSearchItems(result.stickers.filter { validSticker($0.id) })
     }
     private func validSticker(_ id: String) -> Bool {
@@ -1261,10 +1400,13 @@ import CryptoKit
         clearContactContent()
         expiryTask?.cancel(); expiryTask = nil
         deadline = nil; auth = nil; chats = []; messages = []; chat = nil
-        lastFullMessagesAt = 0; lastCommunityAt = 0
+        lastFullMessagesAt = 0; lastCommunityAt = 0; lastOlderReconciliationAt = 0
+        olderAuditCursor = nil
         visibleIDs = []; sentReadIDs = []; pendingID = nil; pendingText = nil; pendingChatID = nil
         resumeChatID = nil; chatsRequest = nil; messagesRequest = nil
         loadingChats = false; loadingMessages = false; hasMore = false
+        loadingOlderMessages = false; queuedOlderPage = false; queuedManualRefresh = false
+        availableStickerSources = ["public"]
         installURL = nil; updateDescription = ""; phase = .signedOut
     }
     func checkUpdate() async {

@@ -342,7 +342,10 @@ struct Sticker: Decodable, Identifiable {
     let image: String?
     var animated: Bool? = nil
 }
-struct StickerReply: Decodable { let stickers: [Sticker] }
+struct StickerReply: Decodable {
+    let stickers: [Sticker]
+    let sources: [String]?
+}
 struct StickerImageReply: Decodable { let image: String? }
 struct AvatarReply: Decodable { let avatar: String? }
 struct ProfileReply: Decodable {
@@ -501,11 +504,11 @@ final class APIClient: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
             let detail = try? JSONDecoder().decode(ErrorEnvelope.self, from: data)
             throw APIError(status: http.statusCode, message: detail?.error.message ?? "服务器请求失败（\(http.statusCode)）。", code: detail?.error.code)
         }
-        // A loaded 200-message window can exceed 2 MiB with long Telegram
-        // text even after inline media previews are bounded. Other endpoints
-        // keep the smaller response cap.
+        // A loaded message page can exceed 2 MiB with long Telegram text even
+        // after inline media previews are bounded. This also covers an older
+        // page with a validated before cursor; other endpoints keep 2 MiB.
         let messagePage = method == "GET" && path.range(
-            of: "^v1/chats/-?[0-9]{1,16}/messages\\?limit=([1-9][0-9]{0,2})$",
+            of: "^v1/chats/-?[0-9]{1,16}/messages\\?(before=[1-9][0-9]{0,15}&)?limit=([1-9][0-9]{0,2})$",
             options: .regularExpression) != nil
         guard data.count <= (messagePage ? 8 : 2) * 1024 * 1024 else {
             throw APIError(status: 0, message: "服务器响应过大。")

@@ -214,18 +214,31 @@ private struct FloatingTabs: View {
 }
 
 struct ChatListScreen: View {
+    private enum ListFilter: Hashable {
+        case all, unread, people, groups, channels
+
+        func includes(_ chat: Chat) -> Bool {
+            switch self {
+            case .all: return true
+            case .unread: return chat.unread_count > 0
+            case .people: return !chat.isGroup && !chat.isChannel
+            case .groups: return chat.isGroup
+            case .channels: return chat.isChannel
+            }
+        }
+    }
     @EnvironmentObject private var store: SessionStore
     @Environment(\.scenePhase) private var scenePhase
     let openSettings: () -> Void
     @State private var showGlobalSearch = false
-    @State private var unreadOnly = false
+    @State private var listFilter: ListFilter = .all
     @State private var pendingDeletion: Chat?
     @State private var confirmDeletion = false
     @State private var viewIsActive = false
     @State private var viewLifecycle = UUID()
     private var unreadChats: Int { store.chats.filter { $0.unread_count > 0 }.count }
     private var visibleChats: [Chat] {
-        store.chats.filter { !unreadOnly || $0.unread_count > 0 }
+        store.chats.filter { listFilter.includes($0) }
     }
 
     var body: some View {
@@ -259,7 +272,9 @@ struct ChatListScreen: View {
         }
         .onAppear { viewIsActive = true; viewLifecycle = UUID() }
         .onDisappear { viewIsActive = false; clearActions() }
-        .onChange(of: store.auth?.contentIdentity) { _ in clearActions(); showGlobalSearch = false; store.clearSearch() }
+        .onChange(of: store.auth?.contentIdentity) { _ in
+            clearActions(); listFilter = .all; showGlobalSearch = false; store.clearSearch()
+        }
         .onChange(of: scenePhase) { if $0 != .active { clearActions(); showGlobalSearch = false; store.clearSearch() } }
     }
 
@@ -274,10 +289,16 @@ struct ChatListScreen: View {
                     }.foregroundColor(.secondary).padding(.horizontal, 12).frame(minHeight: 44)
                         .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 13))
                 }.buttonStyle(.plain).accessibilityIdentifier("chats.search")
-                HStack(spacing: 18) {
-                    filter("全部", active: !unreadOnly) { unreadOnly = false }
-                    filter(unreadChats > 0 ? "未读 \(unreadChats)" : "未读", active: unreadOnly) { unreadOnly = true }
-                    Spacer()
+                HStack(spacing: 8) {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 18) {
+                            filter("全部", active: listFilter == .all) { listFilter = .all }
+                            filter(unreadChats > 0 ? "未读 \(unreadChats)" : "未读", active: listFilter == .unread) { listFilter = .unread }
+                            filter("私聊", active: listFilter == .people) { listFilter = .people }
+                            filter("群组", active: listFilter == .groups) { listFilter = .groups }
+                            filter("频道", active: listFilter == .channels) { listFilter = .channels }
+                        }
+                    }
                     if store.loadingChats { ProgressView().scaleEffect(0.8).accessibilityLabel("正在同步会话") }
                 }
             }.padding(.horizontal, 16).padding(.top, 4).padding(.bottom, 7)
@@ -334,8 +355,8 @@ struct ChatListScreen: View {
                     .font(.system(size: 42, weight: .light)).foregroundColor(ChatTheme.accent)
                 Text(emptyTitle).font(.title3.weight(.semibold))
                 Text(emptyDetail).font(.subheadline).foregroundColor(.secondary).multilineTextAlignment(.center)
-                if unreadOnly {
-                    Button("显示全部会话") { unreadOnly = false }.frame(minHeight: 44)
+                if listFilter != .all {
+                    Button("显示全部会话") { listFilter = .all }.frame(minHeight: 44)
                 } else {
                     Button("刷新会话") { Task { await store.refreshChats() } }.frame(minHeight: 44).disabled(store.loadingChats)
                 }
@@ -343,11 +364,18 @@ struct ChatListScreen: View {
         }
     }
     private var emptyTitle: String {
-        if unreadOnly { return "没有未读会话" }
+        switch listFilter {
+        case .unread: return "没有未读会话"
+        case .people: return "没有私聊会话"
+        case .groups: return "没有群组会话"
+        case .channels: return "没有频道会话"
+        case .all: break
+        }
         return store.errorMessage != nil ? "暂时无法加载会话" : "还没有会话"
     }
     private var emptyDetail: String {
-        if unreadOnly { return "当前会话没有未读消息。" }
+        if listFilter == .unread { return "当前会话没有未读消息。" }
+        if listFilter != .all { return "当前没有这一类会话。" }
         if store.errorMessage != nil { return "检查网络后重试，已有账号状态会保留。" }
         if store.auth?.licenseKind == .timed {
             return store.auth?.content_policy == "since_activation_all_v1"
@@ -1437,9 +1465,16 @@ private struct StickerPalette: View {
     let onClose: () -> Void
     @State private var stickers: [Sticker] = []
     @State private var choice = 0
+    @State private var source = "public"
     @State private var loading = true
     @State private var failed = false
     @State private var attempt = 0
+    private var canUsePersonalStickers: Bool {
+        store.auth?.licenseKind == .exclusive && store.availableStickerSources.count > 1
+    }
+    private var currentSource: String {
+        canUsePersonalStickers && store.availableStickerSources.contains(source) ? source : "public"
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -1458,6 +1493,17 @@ private struct StickerPalette: View {
                         .frame(width: 44, height: 44)
                 }.accessibilityLabel("收起贴纸")
             }.padding(.leading, 20).padding(.trailing, 8)
+            if choice != 0 && canUsePersonalStickers {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        sourceButton("精选", value: "public")
+                        if store.availableStickerSources.contains("installed") { sourceButton("我的", value: "installed") }
+                        if store.availableStickerSources.contains("recent") { sourceButton("最近", value: "recent") }
+                        if store.availableStickerSources.contains("favorite") { sourceButton("收藏", value: "favorite") }
+                    }.padding(.horizontal, 14).padding(.vertical, 5)
+                }
+                .accessibilityLabel("贴纸来源")
+            }
             if choice == 0 {
                 ScrollView {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 52, maximum: 72), spacing: 8)], spacing: 8) {
@@ -1514,7 +1560,7 @@ private struct StickerPalette: View {
             loading = true; failed = false
             defer { if !Task.isCancelled { loading = false } }
             do {
-                let result = try await store.loadStickers(animated: choice == 2)
+                let result = try await store.loadStickers(animated: choice == 2, source: currentSource)
                 guard !Task.isCancelled else { return }
                 stickers = result
             } catch {
@@ -1522,6 +1568,19 @@ private struct StickerPalette: View {
                 failed = true
             }
         }
+    }
+    private func sourceButton(_ label: String, value: String) -> some View {
+        Button {
+            guard source != value else { return }
+            source = value; stickers = []; loading = true; failed = false; attempt += 1
+        } label: {
+            Text(label).font(.footnote.weight(source == value ? .semibold : .regular))
+                .foregroundColor(source == value ? ChatTheme.accent : .secondary)
+                .padding(.horizontal, 12).frame(minHeight: 30)
+                .background(source == value ? ChatTheme.accent.opacity(0.12) : Color(.tertiarySystemFill), in: Capsule())
+        }
+        .buttonStyle(.plain).disabled(sendingID != nil)
+        .accessibilityAddTraits(source == value ? .isSelected : [])
     }
 }
 
@@ -3635,6 +3694,10 @@ private extension ChatScreen {
     }
     var chatOptions: some View {
         Menu {
+            Button {
+                Task { await store.refreshCurrentChat() }
+            } label: { Label("刷新消息", systemImage: "arrow.clockwise") }
+                .disabled(store.loadingMessages)
             Button { pauseReading(); showMedia = true } label: { Label("媒体与文件", systemImage: "photo.on.rectangle.angled") }
             if store.auth?.licenseKind == .timed {
                 Button { presentPlan(.bookmarks) } label: { Label("本会话收藏", systemImage: "bookmark") }
@@ -3668,7 +3731,8 @@ private extension ChatScreen {
     }
     func endSelection() { selecting = false; selectedIDs.removeAll() }
     func canDelete(_ message: Message) -> Bool {
-        guard canCompose, message.status == "sent", !chat.isChannel else { return false }
+        guard canCompose, message.status == "sent" else { return false }
+        if chat.isChannel { return message.outgoing }
         return message.outgoing || isPrivateChat
     }
     var selectionBar: some View {
@@ -3741,7 +3805,7 @@ private extension ChatScreen {
     }
     func startEditing(_ message: Message) {
         guard canCompose, message.outgoing, message.status == "sent", message.edit_kind != nil,
-              !chat.isChannel, store.messages.contains(where: { $0.id == message.id && $0.text == message.text }) else { return }
+              store.messages.contains(where: { $0.id == message.id && $0.text == message.text }) else { return }
         if editing == nil {
             previousDraft = ComposerDraft(text: text, mentions: mentions, replying: replying, cursor: cursor)
         }
@@ -3823,7 +3887,7 @@ private extension ChatScreen {
             Button { showReactions(message) } label: { Label("表情回应", systemImage: "face.smiling") }
             Button { presentPlan(.forward, [message]) } label: { Label("转发", systemImage: "arrowshape.turn.up.right") }
             Button { presentPlan(.save, [message]) } label: { Label("收藏", systemImage: "bookmark") }
-            if canCompose && message.outgoing && message.edit_kind != nil && !chat.isChannel {
+            if canCompose && message.outgoing && message.edit_kind != nil {
                 Button { startEditing(message) } label: { Label("编辑", systemImage: "pencil") }
             }
             Button {
@@ -3928,7 +3992,7 @@ private struct ActionSheetContent: View {
         case .forward:
             if let target = destination {
                 Section {
-                    Label(target.title, systemImage: target.isGroup ? "person.2" : "person")
+                    Label(target.title, systemImage: target.isChannel ? "megaphone" : (target.isGroup ? "person.2" : "person"))
                     Button("确认转发") { submit("forward", ["destination": target.id, "expected_title": target.title]) }
                     Button("重新选择") { destination = nil }
                 } header: { Text("接收会话") }

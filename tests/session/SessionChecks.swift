@@ -49,6 +49,10 @@ import Foundation
     static var chatActions: [String] = []
     static var failChats = false
     static var messagePages: [Int: Data] = [:]
+    static var historyIDs: [Int]?
+    static var historyTexts: [Int: String] = [:]
+    static var historyOverrides: [String: Data] = [:]
+    static var stickerSources: [String] = []
     static var channelCanSend = false
     static var channelSendForbidden = false
     static var holdNextChats = false
@@ -105,6 +109,15 @@ import Foundation
             ["id":String(number), "chat_id":"10", "text":"Message \(number)",
              "outgoing":false, "date":Double(number)]
         }, "has_more":false])
+    }
+    static func historyPage(before: Int?, limit: Int) -> Data {
+        let candidates = (historyIDs ?? []).filter { id in before.map { id < $0 } ?? true }
+        let selected = Array(candidates.suffix(limit))
+        return json(["messages": selected.map { number -> [String: Any] in
+            ["id": String(number), "chat_id": "10",
+             "text": historyTexts[number] ?? "Message \(number)",
+             "outgoing": false, "date": Double(number)]
+        }, "has_more": candidates.count > selected.count])
     }
     static var chats: Data { json(["chats":[["id":"10", "title":"Isolated conversation", "last_message":chatDeleted ? "" : "Test", "unread_count":1, "is_pinned":chatPinned]]]) }
     static var sent: Data { json(["id":"102", "chat_id":"10", "text":"Test send", "outgoing":true, "date":2, "status":"sent"]) }
@@ -198,8 +211,10 @@ import Foundation
             precondition(method == "POST" && body?["user_id"] as? String == "7")
             data = Self.json(["avatar":"BAUG"])
         } else if path == "v1/stickers" {
-            precondition(method == "POST" && body?.isEmpty == true)
-            data = Self.json(["stickers":[["id":Self.stickerID,"emoji":"🙂"],["id":"bad","emoji":"🙂"]]])
+            precondition(method == "POST" && [nil, "installed", "recent", "favorite"]
+                .contains(body?["source"] as? String))
+            data = Self.json(["sources": Self.stickerSources,
+                              "stickers":[["id":Self.stickerID,"emoji":"🙂"],["id":"bad","emoji":"🙂"]]])
         } else if path == "v1/stickers/image" {
             precondition(method == "POST" && body?["id"] as? String == Self.stickerID)
             data = Self.json(["image":"AQID"])
@@ -290,9 +305,14 @@ import Foundation
                 data = try await withCheckedThrowingContinuation { Self.heldSend = $0 }
             } else { data = Self.sent }
         } else if path.contains("/messages?") {
-            let limit = Int(path.split(separator: "=").last ?? "") ?? 50
+            let query = URLComponents(string: "https://isolated.invalid/" + path)?.queryItems ?? []
+            let limit = Int(query.first(where: { $0.name == "limit" })?.value ?? "") ?? 50
+            let before = Int(query.first(where: { $0.name == "before" })?.value ?? "")
             let page = path.hasPrefix("v1/chats/-10020/")
-                ? Self.json(["messages":[], "has_more":false]) : (Self.messagePages[limit] ?? Self.messages)
+                ? Self.json(["messages":[], "has_more":false])
+                : (Self.historyOverrides[path] ?? (Self.historyIDs == nil
+                    ? Self.messagePages[limit] ?? Self.messages
+                    : Self.historyPage(before: before, limit: limit)))
             if Self.holdNextMessages {
                 Self.holdNextMessages = false
                 data = try await withCheckedThrowingContinuation { Self.heldMessages = $0 }
@@ -381,8 +401,13 @@ import Foundation
         check(person?.bio == "简介" && store.chat == nil, "viewing a profile does not open a chat")
         let wrongPerson = try? await store.profile(.username("lin_xiao", "9"))
         check(wrongPerson == nil, "profile rejects a different public user")
+        APIClient.stickerSources = ["installed", "favorite", "unexpected"]
         let stickers = try! await store.loadStickers()
         check(stickers.count == 1 && stickers[0].id == APIClient.stickerID, "sticker picker excludes invalid sticker IDs")
+        check(store.availableStickerSources == Set(["public", "installed", "favorite"]),
+              "sticker sources come only from the current server contract")
+        let installedStickers = try! await store.loadStickers(source: "installed")
+        check(installedStickers.count == 1, "installed stickers use the selected source")
         let bitmap = try? await store.stickerImage(stickers[0].id)
         check(bitmap == Data([1,2,3]), "sticker image uses authorized transport")
         let chat = store.chats[0]
@@ -422,41 +447,94 @@ import Foundation
         check(acceptedSticker && APIClient.stickerPosts == [APIClient.stickerID], "sticker submission uses a separate request field")
         check(store.messages[0].id == "101", "messages populate after successful load")
 
-        APIClient.messagePages[100] = APIClient.page(Array(1...100))
-        await store.loadMore()
-        check(store.messages.count == 100 && store.messages.first?.id == "1",
-              "loading earlier history retains a bounded 100-message window")
-        APIClient.messagePages[50] = APIClient.page(Array(51...101).filter { $0 != 90 })
-        try? await store.pollCurrentChat()
-        check(store.messages.count == 100 && store.messages.last?.id == "101"
-              && !store.messages.contains(where: { $0.id == "90" }),
-              "fast latest-page poll merges a new arrival and removes a deleted overlapping message")
-        APIClient.messagePages[100] = APIClient.page(Array(1...101).filter { $0 != 20 && $0 != 90 })
-        check(store.messages.contains(where: { $0.id == "20" }),
-              "older loaded history remains visible until the scheduled full check")
-        await store.refreshCurrentChat()
-        check(!store.messages.contains(where: { $0.id == "20" }) && store.messages.last?.id == "101",
-              "full authoritative refresh removes an older deletion without losing the latest message")
-        APIClient.messagePages[50] = APIClient.page(Array(102...151))
-        APIClient.messagePages[200] = APIClient.page(Array(52...151))
-        let messageRequestsBeforeGap = APIClient.paths.count
-        try? await store.pollCurrentChat()
-        check(store.messages.count == 100 && store.messages.first?.id == "52" && store.messages.last?.id == "151"
-              && APIClient.paths.dropFirst(messageRequestsBeforeGap).contains("v1/chats/10/messages?limit=200"),
-              "a disjoint latest page immediately fetches the full window instead of losing middle messages")
-        APIClient.messagePages[50] = APIClient.page(Array(1...50))
-        store.back(); store.open(chat)
-        await eventually("new initial 50-message window") {
-            !store.loadingMessages && store.messages.count == 50 && store.messages.first?.id == "1"
+        APIClient.historyIDs = Array(1...320)
+        store.open(chat)
+        await eventually("newest page before history pagination") {
+            !store.loadingMessages && store.messages.first?.id == "271"
         }
-        APIClient.messagePages[50] = APIClient.page(Array(51...100))
-        APIClient.messagePages[200] = APIClient.page(Array(1...100))
-        let initialGapRequests = APIClient.paths.count
+        check(store.hasMore && store.messages.count == 50,
+              "initial history page advertises older rows")
+        for _ in 0..<6 { await store.loadMore() }
+        check(store.messages.count == 320 && store.messages.first?.id == "1"
+              && store.messages.last?.id == "320" && !store.hasMore,
+              "older pages merge beyond 200 messages without duplicates")
+        check(APIClient.paths.contains("v1/chats/10/messages?before=271&limit=50")
+              && APIClient.paths.contains("v1/chats/10/messages?before=21&limit=50"),
+              "history requests advance the exclusive before cursor")
+
+        APIClient.historyTexts[300] = "Edited 300"
+        APIClient.historyIDs?.removeAll { $0 == 299 }
         try? await store.pollCurrentChat()
-        check(store.messages.count == 100 && store.messages.first?.id == "1" && store.messages.last?.id == "100"
-              && APIClient.paths.dropFirst(initialGapRequests).contains("v1/chats/10/messages?limit=200"),
-              "a disjoint initial 50-message page expands to 200 and preserves the middle backlog")
-        APIClient.messagePages = [:]
+        check(store.messages.count == 319 && store.messages.first?.id == "1"
+              && !store.messages.contains(where: { $0.id == "299" })
+              && store.messages.first(where: { $0.id == "300" })?.text == "Edited 300",
+              "latest poll keeps old pages while applying a remote edit and deletion")
+        APIClient.historyIDs?.append(321)
+        try? await store.pollCurrentChat()
+        check(store.messages.first?.id == "1" && store.messages.last?.id == "321",
+              "new arrivals do not discard previously paged history")
+
+        APIClient.historyIDs?.removeAll { $0 == 20 }
+        APIClient.historyTexts[100] = "Older edit"
+        let auditStart = APIClient.paths.count
+        await store.refreshCurrentChat()
+        check(APIClient.paths.count - auditStart <= 2,
+              "manual refresh audits at most one older page plus the newest window")
+        await store.refreshCurrentChat()
+        check(!store.messages.contains(where: { $0.id == "20" })
+              && store.messages.first(where: { $0.id == "100" })?.text == "Older edit",
+              "rotating older-page audit applies remote edits and deletions")
+
+        store.open(chat)
+        await eventually("fresh history cursor for duplicate test") {
+            !store.loadingMessages && store.messages.first?.id == "271"
+        }
+        let duplicatePath = "v1/chats/10/messages?before=271&limit=50"
+        APIClient.historyOverrides[duplicatePath] = APIClient.json([
+            "messages": [["id": "271", "chat_id": "10", "text": "duplicate", "outgoing": false, "date": 271]],
+            "has_more": true])
+        await store.loadMore()
+        check(!store.hasMore && store.messages.count == 50 && store.errorMessage != nil,
+              "duplicate cursor stops automatic history pagination")
+        APIClient.historyOverrides = [:]
+
+        store.open(chat)
+        await eventually("fresh history cursor for backpressure test") {
+            !store.loadingMessages && store.messages.first?.id == "271"
+        }
+        APIClient.holdNextMessages = true
+        let heldOlder = Task { await store.loadMore() }
+        await eventually("held older-page request") { APIClient.heldMessages != nil }
+        let requestsWhileHeld = APIClient.paths.count
+        await store.loadMore()
+        check(APIClient.paths.count == requestsWhileHeld && store.loadingOlderMessages,
+              "overlapping history requests are coalesced")
+        await store.refreshCurrentChat()
+        check(APIClient.paths.count == requestsWhileHeld,
+              "manual refresh waits behind an in-flight older page")
+        APIClient.heldMessages?.resume(returning: APIClient.historyPage(before: 271, limit: 50))
+        APIClient.heldMessages = nil
+        await heldOlder.value
+        await eventually("queued manual history refresh") {
+            !store.loadingMessages && APIClient.paths.dropFirst(requestsWhileHeld)
+                .contains("v1/chats/10/messages?limit=50")
+        }
+        check(store.messages.count == 100 && store.messages.first?.id == "221",
+              "held history request commits one older page")
+
+        APIClient.holdNextMessages = true
+        let staleOlder = Task { await store.loadMore() }
+        await eventually("held old-scope page") { APIClient.heldMessages != nil }
+        APIClient.contentScope = "scope-after-history"
+        await store.refreshStatus()
+        APIClient.heldMessages?.resume(returning: APIClient.historyPage(before: 221, limit: 50))
+        APIClient.heldMessages = nil
+        await staleOlder.value
+        check(store.messages.isEmpty && store.chat == nil && !store.loadingOlderMessages,
+              "old-scope history response cannot restore private content")
+        APIClient.contentScope = "scope-initial"
+        await store.refreshStatus()
+        APIClient.historyIDs = nil; APIClient.historyTexts = [:]
         store.open(chat)
         await eventually("original conversation after backlog tests") {
             !store.loadingMessages && store.messages.first?.id == "101"
