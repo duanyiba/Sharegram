@@ -1,7 +1,7 @@
 {
   ".gitattributes": "49368efa7d9db2c8e751971bf72ffad853855d3479cecf15ad4b25f3ef7fa292",
   ".gitignore": "770b7750230138017f7bb05e88a757c52e0bb60438749647e5732883489eb3d6",
-  "BridgeChat.xcodeproj/project.pbxproj": "8a899a1ff9f1b8687b4c086dd1c850dbc249f03f273746ac25d512f26067b405",
+  "BridgeChat.xcodeproj/project.pbxproj": "908c1f04178857de68d9162347b759cdcd1243cddc5bfd5815bf4576136ce5c4",
   "BridgeChat.xcodeproj/xcshareddata/xcschemes/BridgeChat.xcscheme": "42d319e59da06723a7f2aadbe3dfeda0106d6ff96d316b449ab5983f7366f7da",
   "BridgeChat/APIClient.swift": "b9cf92c5f50685ebc4098f4549ef5831ce3b81a93f9bf702cdca5edcc0173cfd",
   "BridgeChat/Assets.xcassets/AppIcon.appiconset/Contents.json": "b90546375c56f7c9191aa343050e304e9082e0bfbfd6f03164db8abeae00278a",
@@ -38,7 +38,7 @@
   "BridgeChat/SharedMediaUI.swift": "3694aaae9a74fb54dc9d2e023483962e76a110b66e0a8111128a301412e0db30",
   "BridgeChat/TokenVault.swift": "b46f86c9fcacf575b8d4bc661263d17a9df2ecf9e1ee11c5afa62b5b119c5900",
   "ExportOptions.plist.example": "8ccb221c30e2bf34b18d29eb3b79e3610f40cf2d22275fd30bbc4b509813ab2d",
-  "README.md": "96c1b63f4563777827047213ad89b86fbb20d8fb68866487ab009924f2fe95cc",
+  "README.md": "38c00c766191cb8d4f108efdeca9ee072ea23ba77b09fb9406cc56207b559623",
   "THIRD_PARTY_ASSETS.md": "777c21750146d5bbbae4660b8f39b7c722ce268f8492157fbc15b4d34c8799db",
   "THIRD_PARTY_LICENSES/TWEMOJI_CC-BY-4.0.txt": "8ae9438818c26e4873b91d8c6ad620526c011e27e125677f13031eda903f007c",
   "UPSTREAM_AUDIT.md": "c11775fe7b9cbfe06a4b5753a0f1dd24d11423367787bfc6693f99b761a48dd8",

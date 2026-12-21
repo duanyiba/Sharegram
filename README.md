@@ -1,6 +1,8 @@
 # Bridgegram iOS 用户客户端
 
-原生 SwiftUI 工程，目标 iOS 15 或更高，Bundle ID 为 `app.bridgechat.ios`，候选版本 `0.10.9`，Build `29`。iOS 26 及以上采用原生 Liquid Glass，旧版 iOS 使用兼容外观。用户接口固定为 `https://203.91.74.14:9979`，不提供地址填写或切换入口。提供用户注册、登录、卡密绑定、好友列表、会话和文字聊天；没有后台管理界面，也不要求手机端输入 Telegram 手机号、验证码或两步验证密码。**服务器完成可信 HTTPS 证书签发前，此候选客户端无法连接；不能关闭证书校验或退回 HTTP。**
+原生 SwiftUI 工程，目标 iOS 15 或更高，Bundle ID 为 `app.bridgechat.ios`，候选版本 `0.11.0`，Build `30`。iOS 26 及以上采用原生 Liquid Glass，旧版 iOS 使用兼容外观。用户接口固定为 `https://203.91.74.14:9979`，不提供地址填写或切换入口。提供用户注册、登录、卡密绑定、好友列表、会话和文字聊天；没有后台管理界面，也不要求手机端输入 Telegram 手机号、验证码或两步验证密码。**服务器完成可信 HTTPS 证书签发前，此候选客户端无法连接；不能关闭证书校验或退回 HTTP。**
+
+0.11.0 增加论坛话题、机器人命令与按钮、测验投票、联系人名片与静态位置、消息翻译、文章纯文本预览、GIF 文件发送、贴纸包与可用回应、群成员分页与受限管理、专属账号文件夹，以及按范围分页浏览共享媒体。圆形视频留言目前支持接收与播放，录制和发送仍待实现。以上功能依赖对应的 0.11.0 服务端接口；未签名 IPA 和静态测试不等于真机与真实 Telegram 账号验收。
 
 0.10.9 增加独立归档及左滑归档、当前聊天打开时其他会话同步、好友移除和专属卡黑名单管理、投票参与与创建，以及部分自定义表情展示。投票和表情的实际效果仍需真实 Telegram 账号及签名设备验收；TGS 自定义表情尝试显示静态帧，无法解码时保留 Unicode。服务端须先升级至 0.10.9，并按 [公网 IP HTTPS 迁移说明](../TLS_DEPLOYMENT.md) 一次性更新稳定启动器，取得可信证书，再安装新 IPA。客户端与服务器之间使用系统信任链验证的 TLS 1.3；服务器会处理消息明文，不能称为端到端加密。
 
@@ -39,7 +41,7 @@
 
 此工程提供两种构建入口：GitHub Actions / Mac 上生成**未签名真机 IPA**，以及自行配置证书后导出已签名 IPA。未签名产物需要你使用自己的证书及匹配的描述文件签名后才能安装。构建成功与否以 Actions 的实际运行和产物校验结果为准；真机功能仍需安装后验收。
 
-0.10.9 的验证结果以对应 Actions 运行的 `build-environment.json`、`ipa-validation.json`、`preview-validation.json` 和截图为准。源码检查不代表已经完成云端编译、证书签名或真机安装；旧版本的构建结果不能用于证明本版通过。
+0.11.0 的验证结果以对应 Actions 运行的 `build-environment.json`、`ipa-validation.json`、`preview-validation.json` 和截图为准。源码检查不代表已经完成云端编译、证书签名或真机安装；旧版本的构建结果不能用于证明本版通过。
 
 ## GitHub Actions 生成未签名 IPA
 
@@ -47,7 +49,7 @@
 
 1. 推送工程到 `main`，或在 Actions → **Build unsigned iOS IPA** 中选择 **Run workflow**。
 2. 等待任务成功，在运行页面下载 `BridgeChat-iOS-unsigned-运行序号-尝试次数` artifact（首次构建的名称没有尝试次数后缀）。
-3. 解压 artifact，获得 `BridgeChat-0.10.9-unsigned.ipa`、SHA-256、IPA 校验报告、实际 Xcode/SDK/运行器记录，以及可用时生成的中文登录页截图和 OCR 结果。
+3. 解压 artifact，获得 `BridgeChat-0.11.0-unsigned.ipa`、SHA-256、IPA 校验报告、实际 Xcode/SDK/运行器记录，以及可用时生成的中文登录页截图和 OCR 结果。
 4. 使用自己的签名工具对 IPA 签名，并配置匹配 Bundle ID 的描述文件，然后安装。
 
 `build-unsigned.sh` 使用 Release、iPhoneOS SDK、`arm64` 架构 Archive，在关闭代码签名后将真实 `.app` 打包到 `Payload/BridgeChat.app`。`verify-unsigned-ipa.py` 检查平台、Mach-O 可执行文件、权限和版本，避免误交付模拟器包或源码压缩包。未签名 IPA 不可直接上传到要求签名的服务器安装发布入口，签名完成后再发布。
