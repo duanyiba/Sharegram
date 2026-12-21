@@ -230,6 +230,42 @@ import Foundation
                          && UUID(uuidString: body?["request_id"] as? String ?? "") != nil)
             data = Self.json(["id":"206", "chat_id":"10", "text":"内联消息", "outgoing":true,
                               "date":7, "status":"sent"])
+        } else if path == "v1/instant-view" {
+            precondition(method == "POST" && body?["chat_id"] as? String == "10"
+                         && body?["message_id"] as? String == "101" && body?.count == 2)
+            data = Self.json(["url":"https://example.com/article", "title":"文章",
+                "blocks":[["kind":"paragraph", "text":"纯文本段落"]],
+                "truncated":false, "is_full":true])
+        } else if path == "v1/chats/members/page" || path == "v1/chats/admin/banned" {
+            precondition(method == "POST" && body?["chat_id"] as? String == "-500"
+                         && body?["limit"] as? Int == 40)
+            data = Self.json(["members":[["id":"7", "display_name":"群成员", "username":"member",
+                "role":path.hasSuffix("banned") ? "banned" : "member"]],
+                "next_offset":NSNull(), "has_more":false])
+        } else if path == "v1/chats/admin/capabilities" {
+            precondition(method == "POST" && body?["chat_id"] as? String == "-500")
+            data = Self.json(["can_moderate":true, "actions":["mute","unmute","ban","unban"]])
+        } else if path == "v1/chats/admin/member-status" {
+            precondition(method == "POST" && body?["chat_id"] as? String == "-500"
+                         && body?["user_id"] as? String == "7"
+                         && body?["action"] as? String == "mute"
+                         && body?["expected_role"] as? String == "member"
+                         && body?["confirm"] as? Bool == true)
+            data = Self.json(["ok":true, "role":"restricted"])
+        } else if path == "v1/folders" {
+            precondition(method == "POST" && body?.isEmpty == true)
+            data = Self.json(["folders":[["id":5,"name":"常用","icon":"Custom",
+                "is_shareable":false]], "main_position":0, "tags_enabled":true])
+        } else if path == "v1/folders/chats" {
+            precondition(method == "POST" && body?["folder_id"] as? Int == 5)
+            data = Self.json(["folder_id":5, "chats":[["id":"10", "title":"会话",
+                "last_message":"", "unread_count":0]], "loading":false])
+        } else if path == "v1/folders/create" {
+            precondition(method == "POST" && body?["name"] as? String == "新文件夹"
+                         && body?["included_chat_ids"] as? [String] == ["10"]
+                         && body?["include_groups"] as? Bool == true
+                         && body?["icon"] as? String == "Custom")
+            data = Self.json(["ok":true, "folder_id":6, "pending_refresh":true])
         } else if path == "v1/actions" {
             precondition(method == "POST" && body?["request_id"] is String)
             switch body?["action"] as? String {
@@ -815,10 +851,22 @@ import Foundation
             let inlineMessage = try await store.sendInlineBotResult(chatID:"10", token:inline.results[0].token,
                                                                      requestID:UUID())
             check(inlineMessage.outgoing && inlineMessage.chat_id == "10", "inline send stays in the current chat")
+            store.messages = [Message(id:"101", chat_id:"10", text:"阅读文章", outgoing:false,
+                date:1, status:"sent", media:MessageMedia(kind:"link", title:"文章",
+                    instant_view_version:1))]
+            let article = try await store.instantView(chatID:"10", messageID:"101")
+            check(article.blocks.first?.text == "纯文本段落", "instant view loads only from a visible Telegram preview")
             let group = Chat(id:"-500", title:"Group", last_message:"", unread_count:0)
             store.chat = group
             let topics = try await store.forumTopics(chatID:"-500")
             check(topics.topics.first?.id == 42, "forum list stays in the current group")
+            let members = try await store.groupMembersPage(chatID:"-500")
+            check(members.members.first?.role == "member", "group member page keeps current role")
+            let capabilities = try await store.groupAdminCapabilities(chatID:"-500")
+            check(capabilities.can_moderate, "group management requires current capabilities")
+            let restricted = try await store.groupMemberStatus(chatID:"-500", userID:"7",
+                action:"mute", expectedRole:"member", requestID:UUID().uuidString.lowercased())
+            check(restricted.role == "restricted", "group mutation sends explicit expected role and confirmation")
             let thread = try await store.forumMessages(chatID:"-500", topicID:42)
             check(thread.messages.first?.topic_id == 42, "forum history stays in its topic")
             let topicPost = try await store.sendForumText(chatID:"-500", topicID:42,
@@ -834,6 +882,14 @@ import Foundation
                                                   correctOption:1, explanation:"乙正确", requestID:UUID())
             check(quiz.ok && quiz.message_id == "205", "quiz creation carries the correct choice")
             store.chat = chat
+            let folders = try await store.telegramFolders()
+            check(folders.folders.first?.id == 5, "exclusive folder snapshot remains scoped")
+            let folderChats = try await store.telegramFolderChats(folderID:5)
+            check(folderChats.chats.first?.id == "10", "folder list resolves current chat summaries")
+            var draft = FolderCreateDraft()
+            draft.name = "新文件夹"; draft.includeGroups = true; draft.includedChatIDs = ["10"]
+            let createdFolder = try await store.createTelegramFolder(draft:draft, requestID:UUID())
+            check(createdFolder.folder_id == 6, "folder creation carries selected chats and filters")
             do {
                 try await store.sendAttachment(file, chatID:"20", caption:"", replyTo:nil) { _ in }
                 fatalError("cross-chat attachment")

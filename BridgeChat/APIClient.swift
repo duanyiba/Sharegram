@@ -299,6 +299,7 @@ struct MessageMedia: Decodable {
     let poll_closed: Bool?
     let poll_multiple: Bool?
     let poll_quiz: Bool?
+    let instant_view_version: Int?
     let protected: Bool?
     let spoiler: Bool?
     let has_text: Bool?
@@ -308,12 +309,14 @@ struct MessageMedia: Decodable {
          preview: String? = nil, mini_preview: String? = nil, file: String? = nil, options: [String]? = nil,
          poll_options: [PollOption]? = nil, poll_closed: Bool? = nil,
          poll_multiple: Bool? = nil, poll_quiz: Bool? = nil,
+         instant_view_version: Int? = nil,
          protected: Bool? = nil, spoiler: Bool? = nil, has_text: Bool? = nil) {
         self.kind = kind; self.title = title; self.detail = detail; self.url = url
         self.size = size; self.filename = filename; self.duration = duration
         self.preview = preview; self.mini_preview = mini_preview; self.file = file; self.options = options
         self.poll_options = poll_options; self.poll_closed = poll_closed
         self.poll_multiple = poll_multiple; self.poll_quiz = poll_quiz
+        self.instant_view_version = instant_view_version
         self.protected = protected; self.spoiler = spoiler; self.has_text = has_text
     }
 }
@@ -377,6 +380,47 @@ struct Sticker: Decodable, Identifiable {
 struct StickerReply: Decodable {
     let stickers: [Sticker]
     let sources: [String]?
+}
+struct StickerSetSummary: Decodable, Identifiable {
+    let id: String
+    let title: String
+    let name: String
+    let size: Int
+    let installed: Bool
+    let archived: Bool
+}
+struct StickerSetsReply: Decodable {
+    let source: String
+    let sets: [StickerSetSummary]
+    let has_more: Bool
+    let next_offset: Int?
+    let next_cursor: String?
+    let truncated: Bool?
+}
+struct StickerSetDetailReply: Decodable {
+    let `set`: StickerSetSummary
+    let stickers: [Sticker]
+    let has_more: Bool
+    let next_offset: Int?
+}
+struct ReactionChoice: Decodable, Identifiable {
+    let kind: String
+    let emoji: String?
+    let token: String?
+    let needs_premium: Bool
+    var id: String { kind + ":" + (emoji ?? token ?? "") }
+    private enum CodingKeys: String, CodingKey {
+        case kind, emoji, needs_premium
+        case token = "id"
+    }
+}
+struct ReactionCatalog: Decodable {
+    let allow_custom_emoji: Bool
+    let are_tags: Bool
+    let unavailable: Bool
+    let top_reactions: [ReactionChoice]
+    let recent_reactions: [ReactionChoice]
+    let popular_reactions: [ReactionChoice]
 }
 struct StickerImageReply: Decodable {
     let image: String?
@@ -486,6 +530,90 @@ struct InlineBotResult: Decodable, Identifiable {
 struct InlineBotReply: Decodable {
     let results: [InlineBotResult]
     let next_offset: String
+}
+struct InstantViewBlock: Decodable {
+    let kind: String
+    let text: String
+}
+struct InstantViewReply: Decodable {
+    let url: String
+    let title: String
+    let blocks: [InstantViewBlock]
+    let truncated: Bool
+    let is_full: Bool
+}
+struct GroupMember: Decodable, Identifiable {
+    let id: String
+    let display_name: String
+    let username: String?
+    let role: String
+    let status: String?
+    let online: Bool?
+    var handle: String? { username.map { "@" + $0 } }
+    var roleTitle: String {
+        switch role {
+        case "owner": return "群主"
+        case "admin": return "管理员"
+        case "restricted": return "已禁言"
+        case "banned": return "已移出"
+        default: return "成员"
+        }
+    }
+}
+struct GroupMemberPage: Decodable {
+    let members: [GroupMember]
+    let next_offset: Int?
+    let has_more: Bool
+}
+struct GroupAdminCapabilities: Decodable {
+    let can_moderate: Bool
+    let actions: [String]
+}
+struct GroupMemberStatusReply: Decodable {
+    let ok: Bool
+    let role: String
+}
+struct FolderSnapshot: Decodable {
+    let folders: [FolderEntry]
+    let main_position: Int
+    let tags_enabled: Bool
+}
+struct FolderEntry: Decodable, Identifiable, Equatable {
+    let id: Int
+    let name: String
+    let icon: String?
+    let is_shareable: Bool
+}
+struct FolderChatsReply: Decodable {
+    let folder_id: Int
+    let chats: [Chat]
+    let loading: Bool
+}
+typealias TelegramFoldersReply = FolderSnapshot
+typealias TelegramFolderChatsReply = FolderChatsReply
+struct FolderMutationReply: Decodable {
+    let ok: Bool
+    let folder_id: Int?
+    let pending_refresh: Bool?
+}
+struct FolderCreateDraft: Equatable {
+    var name = ""
+    var icon = "Custom"
+    var includeContacts = false
+    var includeNonContacts = false
+    var includeBots = false
+    var includeGroups = false
+    var includeChannels = false
+    var excludeMuted = false
+    var excludeRead = false
+    var excludeArchived = false
+    var includedChatIDs = Set<String>()
+    var canSubmit: Bool {
+        name == name.trimmingCharacters(in: .whitespacesAndNewlines) &&
+        !name.isEmpty && name.utf16.count <= 12 &&
+        (includeContacts || includeNonContacts || includeBots || includeGroups ||
+         includeChannels || !includedChatIDs.isEmpty)
+    }
 }
 struct SearchMessage: Decodable, Identifiable {
     let chat: Chat

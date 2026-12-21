@@ -235,6 +235,7 @@ struct ChatListScreen: View {
     @Environment(\.scenePhase) private var scenePhase
     let openSettings: () -> Void
     @State private var showGlobalSearch = false
+    @State private var showFolderBrowser = false
     @State private var listFilter: ListFilter = .all
     @State private var pendingDeletion: Chat?
     @State private var confirmDeletion = false
@@ -275,12 +276,15 @@ struct ChatListScreen: View {
         .fullScreenCover(isPresented: $showGlobalSearch) {
             AppNavigation { GlobalSearchScreen().environmentObject(store) }
         }
+        .sheet(isPresented: $showFolderBrowser) { FolderBrowserScreen().environmentObject(store) }
         .onAppear { viewIsActive = true; viewLifecycle = UUID() }
         .onDisappear { viewIsActive = false; clearActions() }
         .onChange(of: store.auth?.contentIdentity) { _ in
-            clearActions(); listFilter = .all; showGlobalSearch = false; store.clearSearch()
+            clearActions(); listFilter = .all; showGlobalSearch = false; showFolderBrowser = false; store.clearSearch()
         }
-        .onChange(of: scenePhase) { if $0 != .active { clearActions(); showGlobalSearch = false; store.clearSearch() } }
+        .onChange(of: scenePhase) {
+            if $0 != .active { clearActions(); showGlobalSearch = false; showFolderBrowser = false; store.clearSearch() }
+        }
     }
 
     private var chatList: some View {
@@ -306,6 +310,12 @@ struct ChatListScreen: View {
                         }
                     }
                     if store.loadingChats { ProgressView().scaleEffect(0.8).accessibilityLabel("正在同步会话") }
+                    if store.auth?.licenseKind == .exclusive {
+                        Button { showFolderBrowser = true } label: {
+                            Label("文件夹", systemImage: "folder").font(.footnote)
+                                .frame(minHeight: 36)
+                        }.accessibilityIdentifier("chats.folders")
+                    }
                 }
             }.padding(.horizontal, 16).padding(.top, 4).padding(.bottom, 7)
             Divider()
@@ -986,6 +996,7 @@ struct ChatScreen: View {
     @State private var showMedia = false
     @State private var showPollComposer = false
     @State private var showForumTopics = false
+    @State private var showGroupManagement = false
     @State private var showContactComposer = false
     @State private var showLocationComposer = false
     @State private var openedMedia: Message?
@@ -1230,7 +1241,7 @@ struct ChatScreen: View {
                 viewIsActive = false; visibleLifecycle = UUID(); showingProfile = false
                 endSelection(); plan = nil; deleting = []; deletePrompt = false
                 attachment = nil; openedMedia = nil; showMedia = false; showPollComposer = false
-                showForumTopics = false
+                showForumTopics = false; showGroupManagement = false
                 showContactComposer = false; showLocationComposer = false
                 translatedMessages.removeAll(); translating = nil; translatingID = nil
                 inlineGeneration = UUID(); inlineReply = nil; inlineLoading = false; inlineError = nil
@@ -1638,6 +1649,9 @@ private struct StickerPalette: View {
     @State private var loading = true
     @State private var failed = false
     @State private var attempt = 0
+    @State private var showLibrary = false
+    @State private var clearRecentPrompt = false
+    @State private var stickerNotice: String?
     private var canUsePersonalStickers: Bool {
         store.auth?.licenseKind == .exclusive && store.availableStickerSources.count > 1
     }
@@ -1657,6 +1671,11 @@ private struct StickerPalette: View {
                 }.pickerStyle(.segmented).frame(maxWidth: 210).disabled(sendingID != nil)
                 .onChange(of: choice) { _ in stickers = []; loading = true; failed = false; attempt += 1 }
                 Spacer()
+                if canUsePersonalStickers {
+                    Button { showLibrary = true } label: {
+                        Image(systemName: "square.stack.3d.up").frame(width: 38, height: 44)
+                    }.accessibilityLabel("管理贴纸包")
+                }
                 Button(action: onClose) {
                     Image(systemName: "xmark.circle.fill").font(.title3).foregroundColor(.secondary)
                         .frame(width: 44, height: 44)
@@ -1669,6 +1688,10 @@ private struct StickerPalette: View {
                         if store.availableStickerSources.contains("installed") { sourceButton("我的", value: "installed") }
                         if store.availableStickerSources.contains("recent") { sourceButton("最近", value: "recent") }
                         if store.availableStickerSources.contains("favorite") { sourceButton("收藏", value: "favorite") }
+                        if source == "recent" {
+                            Button("清空最近") { clearRecentPrompt = true }
+                                .font(.footnote).foregroundColor(.red)
+                        }
                     }.padding(.horizontal, 14).padding(.vertical, 5)
                 }
                 .accessibilityLabel("贴纸来源")
@@ -1716,6 +1739,18 @@ private struct StickerPalette: View {
                                 onSelect(sticker)
                             }
                             .disabled(sendingID != nil || store.busy || store.auth?.canChat != true)
+                            .contextMenu {
+                                if canUsePersonalStickers {
+                                    Button(source == "favorite" ? "取消收藏" : "收藏贴纸") {
+                                        changeFavorite(sticker, add: source != "favorite")
+                                    }
+                                    if source == "recent" {
+                                        Button("从最近使用移除", role: .destructive) {
+                                            removeRecent(sticker)
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }.padding(.horizontal, 14).padding(.bottom, 14)
                 }
@@ -1723,6 +1758,21 @@ private struct StickerPalette: View {
         }
         .background(ChatTheme.surface, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
         .padding(.horizontal, 8)
+        .sheet(isPresented: $showLibrary) { StickerLibraryScreen(onSelect: onSelect) }
+        .confirmationDialog("清空最近使用的贴纸？", isPresented: $clearRecentPrompt,
+                            titleVisibility: .visible) {
+            Button("清空最近", role: .destructive) {
+                Task {
+                    do { try await store.clearRecentStickers(); stickers = []; attempt += 1 }
+                    catch { stickerNotice = error.localizedDescription }
+                }
+            }
+            Button("取消", role: .cancel) {}
+        }
+        .alert("贴纸操作", isPresented: Binding(get: { stickerNotice != nil },
+            set: { if !$0 { stickerNotice = nil } })) {
+            Button("知道了", role: .cancel) {}
+        } message: { Text(stickerNotice ?? "") }
         .task(id: attempt) {
             guard choice != 0 else { return }
             guard stickers.isEmpty else { return }
@@ -1750,6 +1800,336 @@ private struct StickerPalette: View {
         }
         .buttonStyle(.plain).disabled(sendingID != nil)
         .accessibilityAddTraits(source == value ? .isSelected : [])
+    }
+    private func changeFavorite(_ sticker: Sticker, add: Bool) {
+        Task {
+            do { try await store.favoriteSticker(id: sticker.id, add: add); stickers = []; attempt += 1 }
+            catch { stickerNotice = error.localizedDescription }
+        }
+    }
+    private func removeRecent(_ sticker: Sticker) {
+        Task {
+            do { try await store.removeRecentSticker(id: sticker.id); stickers = []; attempt += 1 }
+            catch { stickerNotice = error.localizedDescription }
+        }
+    }
+}
+
+private struct StickerSetChangePlan: Identifiable {
+    let id = UUID()
+    let set: StickerSetSummary
+    let action: String
+}
+
+private struct StickerLibraryScreen: View {
+    @EnvironmentObject private var store: SessionStore
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
+    let onSelect: (Sticker) -> Void
+    @State private var source = "installed"
+    @State private var query = ""
+    @State private var sets = [StickerSetSummary]()
+    @State private var nextOffset: Int?
+    @State private var nextCursor: String?
+    @State private var hasMore = false
+    @State private var loading = false
+    @State private var notice: String?
+    @State private var selected: StickerSetSummary?
+    @State private var pendingChange: StickerSetChangePlan?
+    @State private var generation = UUID()
+
+    private var eligible: Bool {
+        scenePhase == .active && store.phase == .ready && store.auth?.licenseKind == .exclusive
+    }
+    var body: some View {
+        AppNavigation {
+            List {
+                Section {
+                    Picker("贴纸包", selection: $source) {
+                        Text("已安装").tag("installed")
+                        Text("已归档").tag("archived")
+                        Text("搜索").tag("search")
+                    }.pickerStyle(.segmented)
+                    if source == "search" {
+                        TextField("搜索公开贴纸包", text: $query)
+                            .textInputAutocapitalization(.never)
+                    }
+                }
+                if let notice {
+                    Section { Text(notice).font(.footnote).foregroundColor(.red) }
+                }
+                Section {
+                    ForEach(sets) { item in
+                        Button { selected = item } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: "square.stack.3d.up.fill")
+                                    .foregroundColor(ChatTheme.accent).frame(width: 32)
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(item.title).font(.headline).foregroundColor(.primary)
+                                    Text("\(item.size) 张 · \(item.installed ? "已安装" : item.archived ? "已归档" : "未安装")")
+                                        .font(.caption).foregroundColor(.secondary)
+                                }
+                                Spacer()
+                                Image(systemName: "chevron.right").font(.caption).foregroundColor(.secondary)
+                            }.padding(.vertical, 5)
+                        }.buttonStyle(.plain)
+                    }
+                    if loading { ProgressView("正在加载贴纸包…").frame(maxWidth: .infinity) }
+                    if !loading && sets.isEmpty && notice == nil && (source != "search" || !query.isEmpty) {
+                        Text("没有贴纸包").foregroundColor(.secondary)
+                    }
+                    if hasMore && !loading {
+                        Button("加载更多") { Task { await load(reset: false, ticket: generation) } }
+                            .frame(maxWidth: .infinity)
+                    }
+                }
+            }
+            .navigationTitle("贴纸包").navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .navigationBarTrailing) { Button("完成") { dismiss() } } }
+        }
+        .task(id: source + ":" + query) {
+            let ticket = generation
+            if source == "search" {
+                do { try await Task.sleep(nanoseconds: 350_000_000) } catch { return }
+            }
+            guard !Task.isCancelled, ticket == generation else { return }
+            await load(reset: true, ticket: ticket)
+        }
+        .onChange(of: source) { _ in reset() }
+        .onChange(of: query) { _ in reset() }
+        .onChange(of: store.auth?.contentIdentity) { _ in reset(); dismiss() }
+        .onChange(of: scenePhase) { if $0 == .background { reset(); dismiss() } }
+        .sheet(item: $selected, onDismiss: { Task { await load(reset: true, ticket: generation) } }) { item in
+            StickerSetDetailScreen(summary: item, onSelect: onSelect, onChangeSet: { action in
+                pendingChange = StickerSetChangePlan(set: item, action: action)
+                selected = nil
+            })
+        }
+        .confirmationDialog("更改贴纸包？", isPresented: Binding(get: { pendingChange != nil },
+            set: { if !$0 { pendingChange = nil } }), titleVisibility: .visible,
+            presenting: pendingChange) { plan in
+            Button(plan.action == "install" ? "安装" : plan.action == "archive" ? "归档" : "移除",
+                   role: plan.action == "install" ? nil : .destructive) {
+                Task { await change(plan) }
+            }
+            Button("取消", role: .cancel) {}
+        } message: { plan in Text(plan.set.title) }
+    }
+    private func reset() {
+        generation = UUID(); sets = []; nextOffset = nil; nextCursor = nil
+        hasMore = false; notice = nil
+    }
+    private func load(reset: Bool, ticket: UUID) async {
+        guard eligible, !loading, source != "search" || !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        let identity = store.auth?.contentIdentity
+        loading = true; notice = nil
+        defer { if ticket == generation { loading = false } }
+        do {
+            let reply = try await store.stickerSets(source: source,
+                offset: reset ? nil : nextOffset, cursor: reset ? nil : nextCursor,
+                query: source == "search" ? query : nil)
+            guard ticket == generation, identity == store.auth?.contentIdentity, eligible else { return }
+            if reset { sets = reply.sets }
+            else {
+                let seen = Set(sets.map(\.id))
+                sets.append(contentsOf: reply.sets.filter { !seen.contains($0.id) })
+            }
+            nextOffset = reply.next_offset; nextCursor = reply.next_cursor
+            hasMore = reply.has_more
+        } catch {
+            guard ticket == generation, identity == store.auth?.contentIdentity, eligible else { return }
+            notice = error.localizedDescription
+        }
+    }
+    private func change(_ plan: StickerSetChangePlan) async {
+        guard eligible else { return }
+        do {
+            try await store.changeStickerSet(id: plan.set.id, action: plan.action)
+            pendingChange = nil
+            await load(reset: true, ticket: generation)
+        } catch { notice = error.localizedDescription }
+    }
+}
+
+private struct StickerSetDetailScreen: View {
+    @EnvironmentObject private var store: SessionStore
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
+    let summary: StickerSetSummary
+    let onSelect: (Sticker) -> Void
+    let onChangeSet: (String) -> Void
+    @State private var stickers = [Sticker]()
+    @State private var nextOffset: Int?
+    @State private var loading = false
+    @State private var notice: String?
+    private var eligible: Bool {
+        scenePhase == .active && store.phase == .ready && store.auth?.licenseKind == .exclusive
+    }
+    var body: some View {
+        AppNavigation {
+            ScrollView {
+                VStack(spacing: 14) {
+                    HStack {
+                        Text(summary.title).font(.title2.bold())
+                        Spacer()
+                        if !summary.installed {
+                            Button("安装") { onChangeSet("install"); dismiss() }
+                        } else {
+                            Menu("管理") {
+                                Button("移除") { onChangeSet("uninstall"); dismiss() }
+                                Button("归档") { onChangeSet("archive"); dismiss() }
+                            }
+                        }
+                    }
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 74, maximum: 108), spacing: 8)]) {
+                        ForEach(stickers) { sticker in
+                            StickerArtwork(sticker: sticker, sending: false) { onSelect(sticker) }
+                        }
+                    }
+                    if loading { ProgressView("正在载入贴纸…") }
+                    if let notice { Text(notice).font(.footnote).foregroundColor(.red) }
+                    if nextOffset != nil && !loading {
+                        Button("加载更多") { Task { await load() } }.frame(minHeight: 44)
+                    }
+                }.padding(16)
+            }.navigationTitle("贴纸包详情").navigationBarTitleDisplayMode(.inline)
+                .toolbar { ToolbarItem(placement: .navigationBarTrailing) { Button("完成") { dismiss() } } }
+        }
+        .task { await load() }
+        .onChange(of: store.auth?.contentIdentity) { _ in stickers = []; dismiss() }
+        .onChange(of: scenePhase) { if $0 == .background { stickers = []; dismiss() } }
+    }
+    private func load() async {
+        guard eligible, !loading, stickers.isEmpty || nextOffset != nil else { return }
+        let identity = store.auth?.contentIdentity
+        let offset = nextOffset ?? 0
+        loading = true; notice = nil
+        defer { loading = false }
+        do {
+            let reply = try await store.stickerSetDetail(id: summary.id, offset: offset)
+            guard eligible, identity == store.auth?.contentIdentity else { return }
+            let seen = Set(stickers.map(\.id))
+            stickers.append(contentsOf: reply.stickers.filter { !seen.contains($0.id) })
+            nextOffset = reply.next_offset
+        } catch {
+            guard eligible, identity == store.auth?.contentIdentity else { return }
+            notice = error.localizedDescription
+        }
+    }
+}
+
+private struct ReactionChooserScreen: View {
+    @EnvironmentObject private var store: SessionStore
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
+    let message: Message
+    @State private var catalog: ReactionCatalog?
+    @State private var loading = false
+    @State private var working = false
+    @State private var notice: String?
+    private let quick = ["👍", "❤", "🔥", "👏", "😁", "🎉", "😍", "🤔", "😢", "👎"]
+    private var choices: [ReactionChoice] {
+        guard let catalog else { return [] }
+        let all = catalog.top_reactions + catalog.recent_reactions + catalog.popular_reactions
+        var seen = Set<String>()
+        return all.filter { seen.insert($0.id).inserted }
+    }
+    private var eligible: Bool {
+        scenePhase == .active && store.phase == .ready && store.chat?.id == message.chat_id &&
+            store.messages.contains(where: { $0.id == message.id && $0.chat_id == message.chat_id })
+    }
+    var body: some View {
+        AppNavigation {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    if loading { ProgressView("正在读取可用表情…") }
+                    if let notice {
+                        Text(notice).font(.footnote).foregroundColor(.red)
+                        Button("重试读取") { Task { await load() } }
+                    }
+                    if !choices.isEmpty {
+                        Text("当前可用").font(.headline)
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 60, maximum: 80), spacing: 8)]) {
+                            ForEach(choices) { choice in
+                                Button { apply(choice) } label: {
+                                    VStack(spacing: 3) {
+                                        if choice.kind == "emoji" {
+                                            Text(choice.emoji ?? "").font(.system(size: 30))
+                                        } else {
+                                            Image(systemName: "sparkles.square.filled.on.square")
+                                                .font(.title2).foregroundColor(ChatTheme.accent)
+                                        }
+                                        if choice.kind == "custom" {
+                                            Text(choice.needs_premium ? "自定义 · Premium" : "自定义")
+                                                .font(.caption2).lineLimit(1)
+                                        }
+                                    }.frame(maxWidth: .infinity, minHeight: 58)
+                                        .background(ChatTheme.surface, in: RoundedRectangle(cornerRadius: 12))
+                                }.buttonStyle(.plain).disabled(working || !eligible)
+                            }
+                        }
+                    } else {
+                        Text("常用表情").font(.headline)
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 60, maximum: 80), spacing: 8)]) {
+                            ForEach(quick, id: \.self) { emoji in
+                                Button { applyEmoji(emoji) } label: {
+                                    Text(emoji).font(.system(size: 30))
+                                        .frame(maxWidth: .infinity, minHeight: 58)
+                                        .background(ChatTheme.surface, in: RoundedRectangle(cornerRadius: 12))
+                                }.buttonStyle(.plain).disabled(working || !eligible)
+                            }
+                        }
+                    }
+                }.padding(16)
+            }
+            .background(ChatTheme.canvas.ignoresSafeArea())
+            .navigationTitle("表情回应").navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .navigationBarTrailing) { Button("完成") { dismiss() } } }
+        }
+        .task { await load() }
+        .onChange(of: store.auth?.contentIdentity) { _ in catalog = nil; dismiss() }
+        .onChange(of: scenePhase) { if $0 == .background { catalog = nil; dismiss() } }
+    }
+    private func load() async {
+        guard eligible, !loading, store.auth?.licenseKind == .exclusive else { return }
+        let identity = store.auth?.contentIdentity
+        loading = true; notice = nil
+        defer { loading = false }
+        do {
+            let result = try await store.availableReactions(chatID: message.chat_id, messageID: message.id)
+            guard eligible, identity == store.auth?.contentIdentity else { return }
+            catalog = result
+            if result.unavailable { notice = "这条消息暂不能添加表情。" }
+        } catch {
+            guard eligible, identity == store.auth?.contentIdentity else { return }
+            notice = error.localizedDescription
+        }
+    }
+    private func apply(_ choice: ReactionChoice) {
+        if choice.kind == "emoji", let emoji = choice.emoji { applyEmoji(emoji) }
+        else if choice.kind == "custom", let token = choice.token { perform("react_custom", options: ["token":token, "add":true]) }
+    }
+    private func applyEmoji(_ emoji: String) {
+        let chosen = message.reactions?.contains(where: { $0.emoji == emoji && $0.chosen }) == true
+        perform("react", options: ["emoji":emoji, "add":!chosen])
+    }
+    private func perform(_ action: String, options: [String: Any]) {
+        guard eligible, !working, catalog?.unavailable != true else { return }
+        let identity = store.auth?.contentIdentity
+        working = true; notice = nil
+        Task {
+            defer { working = false }
+            do {
+                _ = try await store.messageAction(action, chatID: message.chat_id,
+                                                  messageID: message.id, options: options)
+                guard identity == store.auth?.contentIdentity else { return }
+                await store.refreshCurrentChat()
+                dismiss()
+            } catch {
+                guard identity == store.auth?.contentIdentity else { return }
+                notice = error.localizedDescription
+            }
+        }
     }
 }
 
@@ -3296,7 +3676,7 @@ import ImageIO
 import QuickLook
 
 private enum AttachmentSource: String, Identifiable {
-    case library, camera, document, voice
+    case library, camera, document, animation, voice
     var id: String { rawValue }
 
     var label: String {
@@ -3304,13 +3684,14 @@ private enum AttachmentSource: String, Identifiable {
         case .library: return "照片或视频"
         case .camera: return "拍照"
         case .document: return "文件"
+        case .animation: return "GIF 动图"
         case .voice: return "语音消息"
         }
     }
 }
 
 private enum ComposerIssue: LocalizedError {
-    case tooLarge, read, photo, photoLimits, movie, voice, microphone, camera, noCamera, tooShort
+    case tooLarge, read, photo, photoLimits, movie, animation, voice, microphone, camera, noCamera, tooShort
     var errorDescription: String? {
         switch self {
         case .tooLarge: return "单个附件不能超过 20 MiB。请压缩或裁剪后重试。"
@@ -3318,6 +3699,7 @@ private enum ComposerIssue: LocalizedError {
         case .photo: return "无法处理这张照片，试试从“文件”发送原件。"
         case .photoLimits: return "图片发送上限为 10 MiB，长宽比不能超过 20。请裁剪或从“文件”发送。"
         case .movie: return "无法读取视频，请选用可播放的 MP4 或 MOV 文件。"
+        case .animation: return "无法读取 GIF 动图，请选择有效且不超过 20 MiB 的 GIF 文件。"
         case .voice: return "无法处理录音。请确认麦克风未被占用，再试一次。"
         case .microphone: return "请在系统设置中允许 Bridgegram 使用麦克风。"
         case .camera: return "请在系统设置中允许 Bridgegram 使用相机。"
@@ -3378,6 +3760,7 @@ private struct PhotoCamera: UIViewControllerRepresentable {
 }
 
 private struct DocumentChooser: UIViewControllerRepresentable {
+    let source: AttachmentSource
     let result: (ComposerInput?) -> Void
     final class Coordinator: NSObject, UIDocumentPickerDelegate {
         let receive: (ComposerInput?) -> Void
@@ -3389,7 +3772,8 @@ private struct DocumentChooser: UIViewControllerRepresentable {
     }
     func makeCoordinator() -> Coordinator { Coordinator(result) }
     func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
-        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.data], asCopy: false)
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: source == .animation ? [.gif] : [.data],
+                                                     asCopy: false)
         picker.allowsMultipleSelection = false
         picker.delegate = context.coordinator
         return picker
@@ -3534,6 +3918,48 @@ private enum ComposerReader {
                                       mime: mov ? "video/quicktime" : "video/mp4",
                                       width: Int(width), height: Int(height), duration: max(1, Int(ceil(seconds))))
         return ComposerSelection(file, video: copy)
+    }
+    static func animation(_ url: URL, coordinator: NSFileCoordinator) throws -> ComposerSelection {
+        let access = url.startAccessingSecurityScopedResource()
+        defer { if access { url.stopAccessingSecurityScopedResource() } }
+        var error: NSError?
+        var result: Result<Data, Error>?
+        coordinator.coordinate(readingItemAt: url, options: .withoutChanges, error: &error) { location in
+            result = Result { try contents(location) }
+        }
+        guard error == nil, let read = result else { throw ComposerIssue.read }
+        let bytes = try read.get()
+        guard bytes.starts(with: "GIF8".utf8),
+              let source = CGImageSourceCreateWithData(bytes as CFData, nil),
+              CGImageSourceGetType(source) as String? == UTType.gif.identifier,
+              (2...1000).contains(CGImageSourceGetCount(source)),
+              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = props[kCGImagePropertyPixelWidth] as? Int,
+              let height = props[kCGImagePropertyPixelHeight] as? Int,
+              width > 0, height > 0, width <= 16384, height <= 16384 else {
+            throw ComposerIssue.animation
+        }
+        let thumbnailOptions: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: 640,
+            kCGImageSourceCreateThumbnailWithTransform: true]
+        guard let frame = CGImageSourceCreateThumbnailAtIndex(source, 0,
+                                                               thumbnailOptions as CFDictionary) else {
+            throw ComposerIssue.animation
+        }
+        var duration = 0.0
+        for index in 0..<CGImageSourceGetCount(source) {
+            let frameProps = CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [CFString: Any]
+            let gif = frameProps?[kCGImagePropertyGIFDictionary] as? [CFString: Any]
+            let delay = (gif?[kCGImagePropertyGIFUnclampedDelayTime] as? Double) ??
+                (gif?[kCGImagePropertyGIFDelayTime] as? Double) ?? 0.1
+            duration += max(0.02, delay)
+            guard duration.isFinite && duration <= 24 * 60 * 60 else { throw ComposerIssue.animation }
+        }
+        let file = OutgoingAttachment(kind: "animation", data: bytes,
+                                      filename: "animation.gif", mime: "image/gif",
+                                      width: width, height: height,
+                                      duration: max(1, Int(ceil(duration))))
+        return ComposerSelection(file, image: UIImage(cgImage: frame))
     }
 }
 
@@ -3812,7 +4238,7 @@ private struct AttachmentComposer: View {
         .interactiveDismissDisabled(uploading || sound.recording)
         .sheet(isPresented: $picker, onDismiss: pickerEnded) {
             if source == .library { AssetChooser(result: picked).ignoresSafeArea() }
-            else { DocumentChooser(result: picked).ignoresSafeArea() }
+            else { DocumentChooser(source: source, result: picked).ignoresSafeArea() }
         }
         .fullScreenCover(isPresented: $camera, onDismiss: pickerEnded) {
             PhotoCamera(result: picked).ignoresSafeArea()
@@ -3972,7 +4398,7 @@ private struct AttachmentComposer: View {
         cancelledPicker = false
         video?.pause()
         switch source {
-        case .document, .library: picker = true
+        case .document, .animation, .library: picker = true
         case .camera, .voice:
             if source == .camera && !UIImagePickerController.isSourceTypeAvailable(.camera) {
                 notice = ComposerIssue.noCamera.errorDescription
@@ -4049,7 +4475,10 @@ private struct AttachmentComposer: View {
             let coordinator = NSFileCoordinator(filePresenter: nil)
             fileCoordinator = coordinator
             DispatchQueue.global(qos: .userInitiated).async {
-                done(Result { try ComposerReader.document(url, coordinator: coordinator) })
+                done(Result {
+                    if source == .animation { return try ComposerReader.animation(url, coordinator: coordinator) }
+                    return try ComposerReader.document(url, coordinator: coordinator)
+                })
             }
         case .asset(let provider):
             let movie = provider.hasItemConformingToTypeIdentifier(UTType.movie.identifier)
@@ -4215,7 +4644,8 @@ private struct TranslationLanguage: Identifiable {
 private extension ChatScreen {
     var coveringMessages: Bool {
         showingProfile || groupProfile || memberProfile != nil || quoteID != nil || showMedia ||
-        openedMedia != nil || attachment != nil || showPollComposer || showForumTopics || showContactComposer ||
+        openedMedia != nil || attachment != nil || showPollComposer || showForumTopics ||
+        showGroupManagement || showContactComposer ||
         showLocationComposer || plan != nil || reacting != nil || deletePrompt
     }
     func pauseReading() {
@@ -4227,6 +4657,7 @@ private extension ChatScreen {
             Button { attach(.library) } label: { Label("照片或视频", systemImage: "photo.on.rectangle") }
             Button { attach(.camera) } label: { Label("拍照", systemImage: "camera") }
             Button { attach(.document) } label: { Label("文件", systemImage: "doc") }
+            Button { attach(.animation) } label: { Label("GIF 动图", systemImage: "photo.on.rectangle.angled") }
             Button { attach(.voice) } label: { Label("语音消息", systemImage: "mic") }
             Button { pauseReading(); showContactComposer = true } label: {
                 Label("联系人名片", systemImage: "person.crop.rectangle")
@@ -4257,6 +4688,11 @@ private extension ChatScreen {
             if chat.isGroup && community?.is_forum == true {
                 Button { pauseReading(); showForumTopics = true } label: {
                     Label("论坛话题", systemImage: "text.bubble")
+                }
+            }
+            if chat.isGroup {
+                Button { pauseReading(); showGroupManagement = true } label: {
+                    Label("群成员", systemImage: "person.3")
                 }
             }
             if !botCommands.isEmpty && writable {
@@ -4613,6 +5049,9 @@ private extension ChatScreen {
             .sheet(isPresented: $showForumTopics, onDismiss: resumeReading) {
                 ForumTopicsScreen(chat: chat)
             }
+            .sheet(isPresented: $showGroupManagement, onDismiss: resumeReading) {
+                GroupManagementScreen(chat: chat).environmentObject(store)
+            }
             .sheet(isPresented: $showContactComposer, onDismiss: resumeReading) {
                 ContactCardComposerScreen(chat: chat)
             }
@@ -4627,14 +5066,8 @@ private extension ChatScreen {
                     bookmarkedJump = id; endSelection()
                 }
             }
-            .confirmationDialog("表情回应", isPresented: Binding(get: { reacting != nil }, set: { if !$0 { reacting = nil } }),
-                                titleVisibility: .visible, presenting: reacting) { item in
-                ForEach(Self.quickEmoji, id: \.self) { symbol in
-                    Button(symbol + (item.reactions?.contains { $0.emoji == symbol && $0.chosen } == true ? "  取消回应" : "")) {
-                        react(item, symbol)
-                    }
-                }
-                Button("取消", role: .cancel) {}
+            .sheet(item: $reacting, onDismiss: resumeReading) { item in
+                ReactionChooserScreen(message: item)
             }
             .confirmationDialog("选择译文语言", isPresented: Binding(get: { translating != nil },
                 set: { if !$0 { translating = nil } }), titleVisibility: .visible,
@@ -5458,8 +5891,8 @@ import AVFoundation
 import Combine
 
 private extension MessageMedia {
-    var isPlayback: Bool { ["voice", "audio", "video", "animation"].contains(kind) }
-    var isVideo: Bool { kind == "video" || kind == "animation" }
+    var isPlayback: Bool { ["voice", "audio", "video", "animation", "video_note"].contains(kind) }
+    var isVideo: Bool { kind == "video" || kind == "animation" || kind == "video_note" }
     var canOpen: Bool {
         protected != true && (file != nil || (kind == "photo" && preview != nil && spoiler != true))
     }
@@ -5518,6 +5951,7 @@ private enum MediaDisplay {
         case "poll": return "chart.bar.fill"
         case "location": return "mappin.and.ellipse"
         case "video", "animation": return "play.rectangle.fill"
+        case "video_note": return "play.circle.fill"
         case "audio", "voice": return "waveform"
         case "link": return "link"
         default: return "doc.fill"
@@ -5565,6 +5999,7 @@ private struct MessageMediaView: View {
     @State private var pollWorking = false
     @State private var pollError: String?
     @State private var closePollPrompt = false
+    @State private var readingArticle = false
     private var chosenPollOptionIDs: [Int] {
         message.media?.poll_options?.filter { $0.is_chosen }.map { $0.id } ?? []
     }
@@ -5603,6 +6038,7 @@ private struct MessageMediaView: View {
             placeholder = false
         }
         .sheet(item: $focused) { MediaFocusViewer(message: $0, inChat: false) }
+        .sheet(isPresented: $readingArticle) { InstantViewScreen(message: message) }
         .confirmationDialog("结束投票后将不能继续作答", isPresented: $closePollPrompt,
                             titleVisibility: .visible) {
             Button("结束投票", role: .destructive) { closePoll() }
@@ -5613,9 +6049,9 @@ private struct MessageMediaView: View {
         .onChange(of: message.id) { _ in selectedPollOptions = Set(chosenPollOptionIDs); pollError = nil }
         .onChange(of: store.auth?.contentIdentity) { _ in
             focused = nil; thumbnail = nil; thumbnailIdentity = nil
-            selectedPollOptions = []; pollError = nil; closePollPrompt = false
+            selectedPollOptions = []; pollError = nil; closePollPrompt = false; readingArticle = false
         }
-        .onChange(of: scenePhase) { if $0 == .background { focused = nil; thumbnail = nil } }
+        .onChange(of: scenePhase) { if $0 == .background { focused = nil; thumbnail = nil; readingArticle = false } }
         .onDisappear { thumbnail = nil; thumbnailKey = nil; thumbnailIdentity = nil }
     }
 
@@ -5673,10 +6109,17 @@ private struct MessageMediaView: View {
             if let thumbnail = safeThumbnail {
                 if media.isPlayback && media.file != nil {
                     Button { open() } label: {
-                        Image(uiImage: thumbnail).resizable().scaledToFit().frame(maxWidth: .infinity, maxHeight: 170)
-                            .clipShape(RoundedRectangle(cornerRadius: 10))
-                            .overlay(Image(systemName: "play.fill").foregroundColor(.white)
-                                .padding(14).background(.black.opacity(0.58), in: Circle()))
+                        Group {
+                            if media.kind == "video_note" {
+                                Image(uiImage: thumbnail).resizable().scaledToFill()
+                                    .frame(width: 160, height: 160).clipShape(Circle())
+                            } else {
+                                Image(uiImage: thumbnail).resizable().scaledToFit()
+                                    .frame(maxWidth: .infinity, maxHeight: 170)
+                                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                            }
+                        }.overlay(Image(systemName: "play.fill").foregroundColor(.white)
+                            .padding(14).background(.black.opacity(0.58), in: Circle()))
                     }.buttonStyle(.plain).accessibilityLabel("播放")
                 } else {
                     Image(uiImage: thumbnail).resizable().scaledToFit().frame(maxWidth: .infinity, maxHeight: 170)
@@ -5712,6 +6155,17 @@ private struct MessageMediaView: View {
                         .lineLimit(1).frame(minHeight: 44)
                 }.font(.subheadline.weight(.medium)).foregroundColor(ChatTheme.accent)
             }
+            if media.kind == "link", (media.instant_view_version ?? 0) > 0,
+               store.chat?.id == message.chat_id,
+               store.messages.contains(where: { $0.id == message.id && $0.chat_id == message.chat_id }) {
+                Button {
+                    guard scenePhase == .active else { return }
+                    readingArticle = true
+                } label: {
+                    Label("阅读文章", systemImage: "doc.text.magnifyingglass")
+                        .font(.subheadline.weight(.medium)).frame(minHeight: 44)
+                }.buttonStyle(.plain).foregroundColor(ChatTheme.accent)
+            }
             if media.file != nil && media.protected != true {
                 Button { open() } label: {
                     HStack(spacing: 8) {
@@ -5719,7 +6173,7 @@ private struct MessageMediaView: View {
                         Text(media.isPlayback ? (media.spoiler == true ? "显示并播放" : "播放") : "下载并查看")
                     }.font(.subheadline.weight(.semibold)).frame(minHeight: 44).foregroundColor(ChatTheme.accent)
                 }.buttonStyle(.plain)
-            } else if ["audio", "voice", "video", "animation", "document"].contains(media.kind) {
+            } else if ["audio", "voice", "video", "animation", "video_note", "document"].contains(media.kind) {
                 Text(MediaDisplay.status(media)).font(.footnote).foregroundColor(.secondary)
             }
         }.padding(10).background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 13))
@@ -5825,6 +6279,86 @@ private struct MessageMediaView: View {
     }
 }
 
+private struct InstantViewScreen: View {
+    @EnvironmentObject private var store: SessionStore
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
+    let message: Message
+    @State private var article: InstantViewReply?
+    @State private var loading = false
+    @State private var notice: String?
+
+    var body: some View {
+        AppNavigation {
+            ScrollView {
+                if let article {
+                    LazyVStack(alignment: .leading, spacing: 16) {
+                        if !article.title.isEmpty {
+                            Text(article.title).font(.title.bold())
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        ForEach(Array(article.blocks.enumerated()), id: \.offset) { _, block in
+                            blockView(block)
+                        }
+                        if article.truncated || !article.is_full {
+                            Text("Telegram 只提供了部分可阅读内容。")
+                                .font(.footnote).foregroundColor(.secondary)
+                        }
+                    }.padding(18).frame(maxWidth: 720).frame(maxWidth: .infinity)
+                } else if loading {
+                    ProgressView("正在读取文章…").padding(30)
+                } else {
+                    VStack(spacing: 12) {
+                        Text(notice ?? "文章暂时不可用").multilineTextAlignment(.center)
+                        Button("重试") { Task { await load() } }
+                    }.padding(30)
+                }
+            }
+            .background(ChatTheme.canvas.ignoresSafeArea())
+            .navigationTitle("阅读文章").navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .navigationBarTrailing) {
+                Button("完成") { dismiss() }
+            }}
+        }
+        .task { await load() }
+        .onChange(of: scenePhase) { if $0 == .background { article = nil; dismiss() } }
+        .onChange(of: store.auth?.contentIdentity) { _ in article = nil; dismiss() }
+    }
+    @ViewBuilder private func blockView(_ block: InstantViewBlock) -> some View {
+        switch block.kind {
+        case "title": Text(block.text).font(.title.bold()).textSelection(.enabled)
+        case "subtitle": Text(block.text).font(.title3).foregroundColor(.secondary).textSelection(.enabled)
+        case "header": Text(block.text).font(.title2.bold()).textSelection(.enabled)
+        case "subheader": Text(block.text).font(.headline).textSelection(.enabled)
+        case "kicker": Text(block.text).font(.caption.weight(.semibold)).foregroundColor(ChatTheme.accent).textSelection(.enabled)
+        case "code": Text(block.text).font(.system(.body, design: .monospaced))
+                .textSelection(.enabled).padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(ChatTheme.surface, in: RoundedRectangle(cornerRadius: 10))
+        case "quote": HStack(alignment: .top, spacing: 10) {
+                Rectangle().fill(ChatTheme.accent).frame(width: 3)
+                Text(block.text).font(.body).italic().textSelection(.enabled)
+            }.fixedSize(horizontal: false, vertical: true)
+        case "footer": Text(block.text).font(.footnote).foregroundColor(.secondary).textSelection(.enabled)
+        default: Text(block.text).font(.body).textSelection(.enabled)
+        }
+    }
+    private func load() async {
+        guard !loading, scenePhase == .active else { return }
+        let identity = store.auth?.contentIdentity
+        loading = true; notice = nil
+        defer { loading = false }
+        do {
+            let result = try await store.instantView(chatID: message.chat_id, messageID: message.id)
+            guard scenePhase == .active, identity == store.auth?.contentIdentity else { return }
+            article = result
+        } catch {
+            guard scenePhase == .active, identity == store.auth?.contentIdentity else { return }
+            notice = error.localizedDescription
+        }
+    }
+}
+
 // Recompute this index from the server's current, authoritative chat window.
 // No second history store, file identifiers or cross-chat cache on the phone.
 private struct ChatMediaBrowser: View {
@@ -5849,7 +6383,7 @@ private struct ChatMediaBrowser: View {
         func accepts(_ message: Message) -> Bool {
             let kind = message.media?.kind ?? ""
             switch self {
-            case .visual: return kind == "photo" || kind == "video" || kind == "animation"
+            case .visual: return kind == "photo" || kind == "video" || kind == "animation" || kind == "video_note"
             case .audio: return kind == "voice" || kind == "audio"
             case .documents: return kind == "document"
             case .links:
@@ -6334,7 +6868,8 @@ private final class MediaPresentation: Identifiable {
             if data.starts(with: "ID3".utf8) { return "语音.mp3" }
             return "语音.aac"
         }
-        let defaults = ["audio": ftyp ? "音频.m4a" : "音频.mp3", "video":"视频.mp4", "animation":"动画.mp4"]
+        let defaults = ["audio": ftyp ? "音频.m4a" : "音频.mp3", "video":"视频.mp4",
+                        "animation":"动画.mp4", "video_note":"视频留言.mp4"]
         let original = (media.filename ?? "").precomposedStringWithCanonicalMapping
         let clean = original.unicodeScalars.filter {
             !CharacterSet.controlCharacters.contains($0) && !CharacterSet(charactersIn: "/\\:").contains($0)
@@ -6420,9 +6955,22 @@ private struct MediaPlayback: View {
                 Spacer()
             } else {
                 if media.isVideo {
-                    MediaVideoDisplay(player: player)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity).contentShape(Rectangle())
-                        .onTapGesture { togglePlayback() }
+                    if media.kind == "video_note" {
+                        GeometryReader { geometry in
+                            let side = max(100, min(400, min(geometry.size.width - 24,
+                                                          geometry.size.height - 24)))
+                            MediaVideoDisplay(player: player)
+                                .frame(width: side, height: side)
+                                .clipShape(Circle())
+                                .overlay(Circle().stroke(Color.white.opacity(0.2), lineWidth: 1))
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                .contentShape(Circle()).onTapGesture { togglePlayback() }
+                        }
+                    } else {
+                        MediaVideoDisplay(player: player)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity).contentShape(Rectangle())
+                            .onTapGesture { togglePlayback() }
+                    }
                 } else {
                     Spacer()
                     if verticalSizeClass != .compact {

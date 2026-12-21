@@ -1227,6 +1227,145 @@ struct CustomEmojiArtwork {
         }
         return reply
     }
+    func groupMembersPage(chatID: String, query: String = "", offset: Int? = nil,
+                          limit: Int = 40) async throws -> GroupMemberPage {
+        try await groupPage(path: "v1/chats/members/page", chatID: chatID, query: query,
+                            offset: offset, limit: limit)
+    }
+    func groupBannedPage(chatID: String, query: String = "", offset: Int? = nil,
+                         limit: Int = 40) async throws -> GroupMemberPage {
+        guard auth?.licenseKind == .exclusive else { throw CancellationError() }
+        return try await groupPage(path: "v1/chats/admin/banned", chatID: chatID, query: query,
+                                   offset: offset, limit: limit)
+    }
+    private func groupPage(path: String, chatID: String, query: String,
+                           offset: Int?, limit: Int) async throws -> GroupMemberPage {
+        try Task.checkCancellation()
+        guard foreground, phase == .ready, auth?.canUseCommunities == true,
+              chat?.id == chatID, chat?.isGroup == true,
+              query.utf16.count <= 80, offset.map({ (0...10000).contains($0) }) ?? true,
+              (1...50).contains(limit) else { throw CancellationError() }
+        let requestEpoch = epoch, selection = chatSelection, identity = auth?.contentIdentity
+        var body: [String: Any] = ["chat_id": chatID, "query": query, "limit": limit]
+        if let offset { body["offset"] = offset }
+        let reply: GroupMemberPage = try await authorized(path, method: "POST", body: body)
+        try Task.checkCancellation()
+        guard foreground, requestEpoch == epoch, selection == chatSelection,
+              identity == auth?.contentIdentity, chat?.id == chatID,
+              reply.members.count <= limit,
+              Set(reply.members.map(\.id)).count == reply.members.count,
+              reply.members.allSatisfy({ validContactID($0.id) && !$0.display_name.isEmpty }),
+              !reply.has_more || reply.next_offset.map({ $0 > (offset ?? 0) && $0 <= 10000 }) == true else {
+            throw CancellationError()
+        }
+        return reply
+    }
+    func groupAdminCapabilities(chatID: String) async throws -> GroupAdminCapabilities {
+        try Task.checkCancellation()
+        guard foreground, phase == .ready, auth?.licenseKind == .exclusive,
+              chat?.id == chatID, chat?.isGroup == true else { throw CancellationError() }
+        let requestEpoch = epoch, selection = chatSelection, identity = auth?.contentIdentity
+        let reply: GroupAdminCapabilities = try await authorized("v1/chats/admin/capabilities", method: "POST",
+            body: ["chat_id": chatID])
+        try Task.checkCancellation()
+        guard foreground, requestEpoch == epoch, selection == chatSelection,
+              identity == auth?.contentIdentity, chat?.id == chatID,
+              Set(reply.actions).isSubset(of: ["mute", "unmute", "ban", "unban"]) else {
+            throw CancellationError()
+        }
+        return reply
+    }
+    func groupMemberStatus(chatID: String, userID: String, action: String,
+                           expectedRole: String, requestID: String) async throws -> GroupMemberStatusReply {
+        try Task.checkCancellation()
+        guard foreground, phase == .ready, auth?.licenseKind == .exclusive,
+              chat?.id == chatID, chat?.isGroup == true,
+              validContactID(userID), ["mute", "unmute", "ban", "unban"].contains(action),
+              ["member", "restricted", "banned"].contains(expectedRole),
+              UUID(uuidString: requestID) != nil, requestID == requestID.lowercased() else {
+            throw CancellationError()
+        }
+        let requestEpoch = epoch, selection = chatSelection, identity = auth?.contentIdentity
+        let reply: GroupMemberStatusReply = try await authorized("v1/chats/admin/member-status", method: "POST",
+            body: ["chat_id": chatID, "user_id": userID, "action": action,
+                   "expected_role": expectedRole, "confirm": true, "request_id": requestID])
+        try Task.checkCancellation()
+        guard reply.ok, foreground, requestEpoch == epoch, selection == chatSelection,
+              identity == auth?.contentIdentity, chat?.id == chatID else { throw CancellationError() }
+        return reply
+    }
+    func telegramFolders() async throws -> TelegramFoldersReply {
+        try Task.checkCancellation()
+        guard foreground, phase == .ready, auth?.licenseKind == .exclusive else { throw CancellationError() }
+        let requestEpoch = epoch, identity = auth?.contentIdentity
+        let reply: TelegramFoldersReply = try await authorized("v1/folders", method: "POST", body: [:])
+        try Task.checkCancellation()
+        guard foreground, requestEpoch == epoch, identity == auth?.contentIdentity,
+              reply.folders.count <= 100, (0...reply.folders.count).contains(reply.main_position),
+              Set(reply.folders.map(\.id)).count == reply.folders.count,
+              reply.folders.allSatisfy({ $0.id > 0 && $0.id <= Int(Int32.max) &&
+                                          !$0.name.isEmpty && $0.name.utf16.count <= 12 }) else {
+            throw CancellationError()
+        }
+        return reply
+    }
+    func telegramFolderChats(folderID: Int) async throws -> TelegramFolderChatsReply {
+        try Task.checkCancellation()
+        guard foreground, phase == .ready, auth?.licenseKind == .exclusive,
+              folderID > 0 && folderID <= Int(Int32.max) else { throw CancellationError() }
+        let requestEpoch = epoch, identity = auth?.contentIdentity
+        let reply: TelegramFolderChatsReply = try await authorized("v1/folders/chats", method: "POST",
+            body: ["folder_id": folderID])
+        try Task.checkCancellation()
+        guard foreground, requestEpoch == epoch, identity == auth?.contentIdentity,
+              reply.folder_id == folderID, reply.chats.count < 10000,
+              Set(reply.chats.map(\.id)).count == reply.chats.count,
+              reply.chats.allSatisfy({ (try? chatPath($0.id)) != nil }) else {
+            throw CancellationError()
+        }
+        return reply
+    }
+    private func folderMutation(_ path: String, body: [String: Any]) async throws -> FolderMutationReply {
+        try Task.checkCancellation()
+        guard foreground, phase == .ready, auth?.licenseKind == .exclusive else { throw CancellationError() }
+        let requestEpoch = epoch, identity = auth?.contentIdentity
+        let reply: FolderMutationReply = try await authorized(path, method: "POST", body: body)
+        try Task.checkCancellation()
+        guard reply.ok, foreground, requestEpoch == epoch, identity == auth?.contentIdentity else {
+            throw CancellationError()
+        }
+        return reply
+    }
+    func createTelegramFolder(draft: FolderCreateDraft, requestID: UUID) async throws -> FolderMutationReply {
+        guard draft.canSubmit, draft.includedChatIDs.count <= 100,
+              draft.includedChatIDs.isSubset(of: Set(chats.map(\.id))) else { throw CancellationError() }
+        let body: [String: Any] = ["name": draft.name, "icon": draft.icon,
+            "included_chat_ids": draft.includedChatIDs.sorted(),
+            "include_contacts": draft.includeContacts, "include_non_contacts": draft.includeNonContacts,
+            "include_bots": draft.includeBots, "include_groups": draft.includeGroups,
+            "include_channels": draft.includeChannels, "exclude_muted": draft.excludeMuted,
+            "exclude_read": draft.excludeRead, "exclude_archived": draft.excludeArchived,
+            "request_id": requestID.uuidString.lowercased()]
+        return try await folderMutation("v1/folders/create", body: body)
+    }
+    func renameTelegramFolder(folderID: Int, name: String, requestID: UUID) async throws -> FolderMutationReply {
+        guard folderID > 0, folderID <= Int(Int32.max), name == name.trimmingCharacters(in: .whitespacesAndNewlines),
+              !name.isEmpty, name.utf16.count <= 12 else { throw CancellationError() }
+        return try await folderMutation("v1/folders/rename", body: ["folder_id": folderID,
+            "name": name, "request_id": requestID.uuidString.lowercased()])
+    }
+    func deleteTelegramFolder(folderID: Int, requestID: UUID) async throws -> FolderMutationReply {
+        guard folderID > 0, folderID <= Int(Int32.max) else { throw CancellationError() }
+        return try await folderMutation("v1/folders/delete", body: ["folder_id": folderID,
+            "confirm": true, "request_id": requestID.uuidString.lowercased()])
+    }
+    func reorderTelegramFolders(ids: [Int], mainPosition: Int,
+                                requestID: UUID) async throws -> FolderMutationReply {
+        guard ids.count <= 100, ids.allSatisfy({ $0 > 0 && $0 <= Int(Int32.max) }),
+              Set(ids).count == ids.count, (0...ids.count).contains(mainPosition) else { throw CancellationError() }
+        return try await folderMutation("v1/folders/reorder", body: ["folder_ids": ids,
+            "main_position": mainPosition, "request_id": requestID.uuidString.lowercased()])
+    }
     func forumMessages(chatID: String, topicID: Int, before: String? = nil,
                        limit: Int = 30) async throws -> MessagesReply {
         try Task.checkCancellation()
@@ -1342,6 +1481,31 @@ struct CustomEmojiArtwork {
               topicID.map({ result.topic_id == $0 }) ?? true else { throw CancellationError() }
         await refreshCurrentChat()
         return result
+    }
+    func instantView(chatID: String, messageID: String) async throws -> InstantViewReply {
+        try Task.checkCancellation()
+        guard foreground, phase == .ready, auth?.canChat == true,
+              chat?.id == chatID, validMessageID(messageID),
+              messages.contains(where: { $0.id == messageID && $0.chat_id == chatID &&
+                  $0.media?.kind == "link" && ($0.media?.instant_view_version ?? 0) > 0 }) else {
+            throw CancellationError()
+        }
+        let requestEpoch = epoch, selection = chatSelection, identity = auth?.contentIdentity
+        let reply: InstantViewReply = try await authorized("v1/instant-view", method: "POST",
+            body: ["chat_id": chatID, "message_id": messageID])
+        try Task.checkCancellation()
+        let kinds: Set<String> = ["title", "subtitle", "header", "subheader", "kicker",
+                                  "paragraph", "code", "footer", "quote", "list"]
+        guard foreground, requestEpoch == epoch, selection == chatSelection,
+              identity == auth?.contentIdentity, chat?.id == chatID,
+              messages.contains(where: { $0.id == messageID && $0.chat_id == chatID &&
+                  $0.media?.kind == "link" && ($0.media?.instant_view_version ?? 0) > 0 }),
+              !reply.blocks.isEmpty, reply.blocks.count <= 256,
+              reply.blocks.allSatisfy({ kinds.contains($0.kind) && !$0.text.isEmpty && $0.text.utf16.count <= 8192 }),
+              reply.blocks.reduce(0, { $0 + $1.text.utf16.count }) <= 131_072 else {
+            throw CancellationError()
+        }
+        return reply
     }
     func groupMembers(_ id: String, query: String) async throws -> [Contact] {
         guard auth?.canUseCommunities == true, id.hasPrefix("-") else { throw CancellationError() }
@@ -1488,6 +1652,97 @@ struct CustomEmojiArtwork {
     }
     private func validSticker(_ id: String) -> Bool {
         id.range(of: "^[A-Za-z0-9_-]{32}$", options: .regularExpression) != nil
+    }
+    func stickerSets(source: String, offset: Int? = nil, cursor: String? = nil,
+                     query: String? = nil) async throws -> StickerSetsReply {
+        try Task.checkCancellation()
+        guard foreground, phase == .ready, auth?.licenseKind == .exclusive,
+              ["installed", "archived", "search"].contains(source),
+              offset.map({ (0...256).contains($0) }) ?? true,
+              cursor.map(validSticker) ?? true,
+              query.map({ !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && $0.utf16.count <= 64 }) ?? true else {
+            throw CancellationError()
+        }
+        let requestEpoch = epoch, identity = auth?.contentIdentity
+        var body: [String: Any] = ["source": source]
+        if source == "installed", let offset { body["offset"] = offset }
+        if source == "archived", let cursor { body["cursor"] = cursor }
+        if source == "search", let query { body["query"] = query }
+        let reply: StickerSetsReply = try await authorized("v1/sticker-sets", method: "POST", body: body)
+        try Task.checkCancellation()
+        guard requestEpoch == epoch, identity == auth?.contentIdentity, foreground,
+              reply.source == source, reply.sets.count <= 24,
+              Set(reply.sets.map(\.id)).count == reply.sets.count,
+              reply.sets.allSatisfy({ validSticker($0.id) && !$0.title.isEmpty && (0...512).contains($0.size) }) else {
+            throw CancellationError()
+        }
+        return reply
+    }
+    func stickerSetDetail(id: String, offset: Int = 0) async throws -> StickerSetDetailReply {
+        try Task.checkCancellation()
+        guard foreground, phase == .ready, auth?.licenseKind == .exclusive,
+              validSticker(id), (0...512).contains(offset) else { throw CancellationError() }
+        let requestEpoch = epoch, identity = auth?.contentIdentity
+        let reply: StickerSetDetailReply = try await authorized("v1/sticker-sets/detail", method: "POST",
+            body: ["id": id, "offset": offset])
+        try Task.checkCancellation()
+        guard requestEpoch == epoch, identity == auth?.contentIdentity, foreground,
+              reply.stickers.count <= 24, reply.stickers.allSatisfy({ validSticker($0.id) }),
+              Set(reply.stickers.map(\.id)).count == reply.stickers.count else { throw CancellationError() }
+        return reply
+    }
+    func changeStickerSet(id: String, action: String) async throws {
+        try Task.checkCancellation()
+        guard foreground, phase == .ready, auth?.licenseKind == .exclusive,
+              validSticker(id), ["install", "uninstall", "archive"].contains(action) else { throw CancellationError() }
+        let identity = auth?.contentIdentity
+        let reply: OKReply = try await authorized("v1/sticker-sets/change", method: "POST",
+            body: ["id": id, "action": action])
+        guard reply.ok, foreground, identity == auth?.contentIdentity else { throw CancellationError() }
+    }
+    func favoriteSticker(id: String, add: Bool) async throws {
+        try Task.checkCancellation()
+        guard foreground, phase == .ready, auth?.licenseKind == .exclusive,
+              validSticker(id) else { throw CancellationError() }
+        let identity = auth?.contentIdentity
+        let reply: OKReply = try await authorized("v1/stickers/favorite", method: "POST",
+            body: ["id": id, "add": add])
+        guard reply.ok, foreground, identity == auth?.contentIdentity else { throw CancellationError() }
+    }
+    func removeRecentSticker(id: String) async throws {
+        try Task.checkCancellation()
+        guard foreground, phase == .ready, auth?.licenseKind == .exclusive,
+              validSticker(id) else { throw CancellationError() }
+        let identity = auth?.contentIdentity
+        let reply: OKReply = try await authorized("v1/stickers/recent/remove", method: "POST", body: ["id": id])
+        guard reply.ok, foreground, identity == auth?.contentIdentity else { throw CancellationError() }
+    }
+    func clearRecentStickers() async throws {
+        try Task.checkCancellation()
+        guard foreground, phase == .ready, auth?.licenseKind == .exclusive else { throw CancellationError() }
+        let identity = auth?.contentIdentity
+        let reply: OKReply = try await authorized("v1/stickers/recent/clear", method: "POST", body: [:])
+        guard reply.ok, foreground, identity == auth?.contentIdentity else { throw CancellationError() }
+    }
+    func availableReactions(chatID: String, messageID: String) async throws -> ReactionCatalog {
+        try Task.checkCancellation()
+        guard foreground, phase == .ready, auth?.licenseKind == .exclusive,
+              chat?.id == chatID, validMessageID(messageID),
+              messages.contains(where: { $0.id == messageID && $0.chat_id == chatID && $0.status == "sent" }) else {
+            throw CancellationError()
+        }
+        let requestEpoch = epoch, selection = chatSelection, identity = auth?.contentIdentity
+        let reply: ReactionCatalog = try await authorized("v1/reactions/available", method: "POST",
+            body: ["chat_id": chatID, "message_id": messageID])
+        try Task.checkCancellation()
+        let all = reply.top_reactions + reply.recent_reactions + reply.popular_reactions
+        guard requestEpoch == epoch, selection == chatSelection, identity == auth?.contentIdentity,
+              foreground, chat?.id == chatID, all.count <= 240,
+              all.allSatisfy({ $0.kind == "emoji" ? $0.emoji?.isEmpty == false :
+                                  $0.kind == "custom" && $0.token.map(validSticker) == true }) else {
+            throw CancellationError()
+        }
+        return reply
     }
     func stickerImage(_ id: String, animated: Bool = false) async throws -> Data? {
         guard validSticker(id) else { return nil }
