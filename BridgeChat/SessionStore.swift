@@ -59,7 +59,7 @@ struct CustomEmojiArtwork {
     private var poller: Task<Void, Never>?
     private var messageWatcher: Task<Void, Never>?
     private var messageWatchID: UUID?
-    private var messageWatchHealthy = false
+    private var messageWatchFailed = false
     private var openChatListPoller: Task<Void, Never>?
     private var openChatListPollID: UUID?
     private var lastOpenChatListPollAt: TimeInterval = 0
@@ -555,8 +555,11 @@ struct CustomEmojiArtwork {
         olderAuditCursor = nil
         lastCommunityAt = 0
         visibleIDs = []; sentReadIDs = []
-        startMessageWatch()
-        Task { await refreshCurrentChat() }
+        let selection = chatSelection
+        Task {
+            await refreshCurrentChat()
+            if selection == chatSelection { startMessageWatch() }
+        }
     }
     func back() {
         if let previous = previousChats.popLast() { open(previous); return }
@@ -1054,7 +1057,7 @@ struct CustomEmojiArtwork {
         messageWatcher?.cancel()
         messageWatcher = nil
         messageWatchID = nil
-        messageWatchHealthy = false
+        messageWatchFailed = false
     }
     private func currentMessageWatch(_ id: UUID, chatID: String, selection: UUID,
                                      requestEpoch: Int, identity: ContentIdentity) -> Bool {
@@ -1068,14 +1071,13 @@ struct CustomEmojiArtwork {
               messageWatcher == nil else { return }
         let watchID = UUID(), selection = chatSelection, requestEpoch = epoch
         messageWatchID = watchID
-        messageWatchHealthy = false
+        messageWatchFailed = false
         messageWatcher = Task { [weak self] in
             guard let self = self else { return }
             defer {
                 if self.messageWatchID == watchID {
                     self.messageWatcher = nil
                     self.messageWatchID = nil
-                    self.messageWatchHealthy = false
                 }
             }
             var known: String?
@@ -1134,7 +1136,7 @@ struct CustomEmojiArtwork {
                         }
                     }
                     known = reply.fingerprint
-                    self.messageWatchHealthy = true
+                    self.messageWatchFailed = false
                     failures = 0
                 } catch {
                     guard !Task.isCancelled,
@@ -1143,7 +1145,7 @@ struct CustomEmojiArtwork {
                                                    identity: identity) else { return }
                     // The existing foreground refresh remains active until a
                     // scoped watch succeeds again. Never reuse an uncertain cursor.
-                    self.messageWatchHealthy = false
+                    self.messageWatchFailed = true
                     known = nil
                     failures = min(failures + 1, 10)
                     do { try await Task.sleep(nanoseconds: UInt64(min(30, failures * 3)) * 1_000_000_000) }
@@ -1156,7 +1158,9 @@ struct CustomEmojiArtwork {
         let recentFull = lastFullMessagesAt > 0 && ProcessInfo.processInfo.systemUptime - lastFullMessagesAt < 15
         let incoming = Set(messages.filter { !$0.outgoing }.map(\.id))
         let needsRead = !visibleIDs.intersection(incoming).subtracting(sentReadIDs).isEmpty
-        if !messageWatchHealthy || needsRead { try await refreshMessages(latestOnly: recentFull) }
+        if (messageWatcher == nil || messageWatchFailed) || needsRead {
+            try await refreshMessages(latestOnly: recentFull)
+        }
         if !loadingMessages, messages.count > messageLimit,
            ProcessInfo.processInfo.systemUptime - lastOlderReconciliationAt >= 60,
            messages.first != nil {

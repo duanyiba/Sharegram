@@ -744,13 +744,13 @@ import Foundation
 
         APIClient.historyTexts[300] = "Edited 300"
         APIClient.historyIDs?.removeAll { $0 == 299 }
-        try? await store.pollCurrentChat()
+        await store.refreshCurrentChat()
         check(store.messages.count == 319 && store.messages.first?.id == "1"
               && !store.messages.contains(where: { $0.id == "299" })
               && store.messages.first(where: { $0.id == "300" })?.text == "Edited 300",
               "latest poll keeps old pages while applying a remote edit and deletion")
         APIClient.historyIDs?.append(321)
-        try? await store.pollCurrentChat()
+        await store.refreshCurrentChat()
         check(store.messages.first?.id == "1" && store.messages.last?.id == "321",
               "new arrivals do not discard previously paged history")
 

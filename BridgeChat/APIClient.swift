@@ -724,6 +724,12 @@ final class APIClient: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
         }
         var request = URLRequest(url: url)
         request.httpMethod = method
+        if path.range(of: "^v1/chats/-?[0-9]{1,16}/messages/watch(\\?known=[0-9a-f]{64})?$",
+                      options: .regularExpression) != nil {
+            // Server waits at most 15 seconds; a stalled connection must
+            // return control to the foreground refresh fallback.
+            request.timeoutInterval = 25
+        }
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         if let token = token { request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization") }
         if let body = body {
