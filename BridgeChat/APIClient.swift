@@ -478,6 +478,11 @@ struct BlockedContactsReply: Decodable {
 struct ContactAddReply: Decodable { let contact: Contact }
 struct ContactChatReply: Decodable { let chat: Chat }
 struct MessagesReply: Decodable { let messages: [Message]; let has_more: Bool }
+struct SharedMediaPage: Decodable {
+    let messages: [Message]
+    let has_more: Bool
+    let next_before: String?
+}
 struct ForumTopicOffset: Decodable {
     let offset_date: Int
     let offset_message_id: String

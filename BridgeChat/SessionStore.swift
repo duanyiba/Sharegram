@@ -1507,6 +1507,29 @@ struct CustomEmojiArtwork {
         }
         return reply
     }
+    func sharedMediaPage(chatID: String, kind: String, before: String? = nil) async throws -> SharedMediaPage {
+        try Task.checkCancellation()
+        guard foreground, phase == .ready, auth?.canChat == true,
+              chat?.id == chatID, ["visual", "files", "audio"].contains(kind),
+              before.map(validMessageID) ?? true else { throw CancellationError() }
+        let requestEpoch = epoch, selection = chatSelection, identity = auth?.contentIdentity
+        var body: [String: Any] = ["chat_id": chatID, "kind": kind]
+        if let before { body["before"] = before }
+        let reply: SharedMediaPage = try await authorized("v1/chats/media", method: "POST", body: body)
+        try Task.checkCancellation()
+        let allowed: Set<String> = kind == "visual" ? ["photo", "video", "video_note", "animation"] :
+            kind == "files" ? ["document"] : ["audio", "voice"]
+        guard foreground, requestEpoch == epoch, selection == chatSelection,
+              identity == auth?.contentIdentity, chat?.id == chatID,
+              reply.messages.count <= 100,
+              Set(reply.messages.map(\.id)).count == reply.messages.count,
+              reply.messages.allSatisfy({ $0.chat_id == chatID && validMessageID($0.id) &&
+                                          $0.media.map({ allowed.contains($0.kind) }) == true }),
+              !reply.has_more || reply.next_before.map(validMessageID) == true else {
+            throw CancellationError()
+        }
+        return reply
+    }
     func groupMembers(_ id: String, query: String) async throws -> [Contact] {
         guard auth?.canUseCommunities == true, id.hasPrefix("-") else { throw CancellationError() }
         let result: GroupMembers = try await authorized("v1/chats/members", method: "POST",
@@ -1698,7 +1721,7 @@ struct CustomEmojiArtwork {
         let identity = auth?.contentIdentity
         let reply: OKReply = try await authorized("v1/sticker-sets/change", method: "POST",
             body: ["id": id, "action": action])
-        guard reply.ok, foreground, identity == auth?.contentIdentity else { throw CancellationError() }
+        guard reply.ok == true, foreground, identity == auth?.contentIdentity else { throw CancellationError() }
     }
     func favoriteSticker(id: String, add: Bool) async throws {
         try Task.checkCancellation()
@@ -1707,7 +1730,7 @@ struct CustomEmojiArtwork {
         let identity = auth?.contentIdentity
         let reply: OKReply = try await authorized("v1/stickers/favorite", method: "POST",
             body: ["id": id, "add": add])
-        guard reply.ok, foreground, identity == auth?.contentIdentity else { throw CancellationError() }
+        guard reply.ok == true, foreground, identity == auth?.contentIdentity else { throw CancellationError() }
     }
     func removeRecentSticker(id: String) async throws {
         try Task.checkCancellation()
@@ -1715,14 +1738,14 @@ struct CustomEmojiArtwork {
               validSticker(id) else { throw CancellationError() }
         let identity = auth?.contentIdentity
         let reply: OKReply = try await authorized("v1/stickers/recent/remove", method: "POST", body: ["id": id])
-        guard reply.ok, foreground, identity == auth?.contentIdentity else { throw CancellationError() }
+        guard reply.ok == true, foreground, identity == auth?.contentIdentity else { throw CancellationError() }
     }
     func clearRecentStickers() async throws {
         try Task.checkCancellation()
         guard foreground, phase == .ready, auth?.licenseKind == .exclusive else { throw CancellationError() }
         let identity = auth?.contentIdentity
         let reply: OKReply = try await authorized("v1/stickers/recent/clear", method: "POST", body: [:])
-        guard reply.ok, foreground, identity == auth?.contentIdentity else { throw CancellationError() }
+        guard reply.ok == true, foreground, identity == auth?.contentIdentity else { throw CancellationError() }
     }
     func availableReactions(chatID: String, messageID: String) async throws -> ReactionCatalog {
         try Task.checkCancellation()

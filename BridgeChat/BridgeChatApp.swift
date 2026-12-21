@@ -994,6 +994,8 @@ struct ChatScreen: View {
     @State private var community: Community?
     @State private var attachment: AttachmentSource?
     @State private var showMedia = false
+    @State private var pendingSharedMedia: Message?
+    @State private var pendingSharedMediaIdentity: ContentIdentity?
     @State private var showPollComposer = false
     @State private var showForumTopics = false
     @State private var showGroupManagement = false
@@ -1229,6 +1231,9 @@ struct ChatScreen: View {
         }
         .task(id: text) { await updateInlineQuery() }
         .onChange(of: composerFocused) { if $0 { showingStickers = false } }
+        .onChange(of: store.auth?.contentIdentity) { _ in
+            pendingSharedMedia = nil; pendingSharedMediaIdentity = nil; showMedia = false
+        }
         .onAppear { viewIsActive = true }
         .onDisappear {
             viewIsActive = false; visibleLifecycle = UUID(); store.replaceVisible([])
@@ -1240,7 +1245,8 @@ struct ChatScreen: View {
             if $0 == .background {
                 viewIsActive = false; visibleLifecycle = UUID(); showingProfile = false
                 endSelection(); plan = nil; deleting = []; deletePrompt = false
-                attachment = nil; openedMedia = nil; showMedia = false; showPollComposer = false
+                attachment = nil; openedMedia = nil; showMedia = false; pendingSharedMedia = nil
+                pendingSharedMediaIdentity = nil; showPollComposer = false
                 showForumTopics = false; showGroupManagement = false
                 showContactComposer = false; showLocationComposer = false
                 translatedMessages.removeAll(); translating = nil; translatingID = nil
@@ -4644,6 +4650,7 @@ private struct TranslationLanguage: Identifiable {
 private extension ChatScreen {
     var coveringMessages: Bool {
         showingProfile || groupProfile || memberProfile != nil || quoteID != nil || showMedia ||
+        pendingSharedMedia != nil ||
         openedMedia != nil || attachment != nil || showPollComposer || showForumTopics ||
         showGroupManagement || showContactComposer ||
         showLocationComposer || plan != nil || reacting != nil || deletePrompt
@@ -5037,7 +5044,30 @@ private extension ChatScreen {
         content
             .environment(\.onOpenChatMedia, { message in pauseReading(); openedMedia = message })
             .sheet(item: $openedMedia, onDismiss: resumeReading) { MediaFocusViewer(message: $0, inChat: true) }
-            .sheet(isPresented: $showMedia, onDismiss: resumeReading) { ChatMediaBrowser(chatID: chat.id) }
+            .sheet(isPresented: $showMedia, onDismiss: {
+                resumeReading()
+                if let pending = pendingSharedMedia {
+                    pendingSharedMedia = nil
+                    if scenePhase == .active, store.chat?.id == chat.id,
+                       store.auth?.contentIdentity == pendingSharedMediaIdentity { openedMedia = pending }
+                    pendingSharedMediaIdentity = nil
+                }
+            }) {
+                if let identity = store.auth?.contentIdentity {
+                    SharedMediaBrowserScreen(chatID: chat.id, contentIdentity: identity,
+                        loadPage: { kind, before in
+                            try await store.sharedMediaPage(chatID: chat.id, kind: kind, before: before)
+                        }, openMessage: { message in
+                            guard scenePhase == .active, store.chat?.id == chat.id,
+                                  store.auth?.contentIdentity == identity,
+                                  message.chat_id == chat.id, message.media?.protected != true,
+                                  message.media?.file != nil || message.media?.preview != nil else { return }
+                            pendingSharedMedia = message
+                            pendingSharedMediaIdentity = identity
+                            showMedia = false
+                        })
+                }
+            }
             .sheet(item: $attachment, onDismiss: resumeReading) { source in
                 AttachmentComposer(source: source, chatID: chat.id, destination: chat.title, replyTo: replying?.id) {
                     replying = nil

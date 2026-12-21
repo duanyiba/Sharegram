@@ -266,6 +266,12 @@ import Foundation
                          && body?["include_groups"] as? Bool == true
                          && body?["icon"] as? String == "Custom")
             data = Self.json(["ok":true, "folder_id":6, "pending_refresh":true])
+        } else if path == "v1/chats/media" {
+            precondition(method == "POST" && body?["chat_id"] as? String == "10"
+                         && body?["kind"] as? String == "visual")
+            data = Self.json(["messages":[["id":"250", "chat_id":"10", "text":"",
+                "outgoing":false, "date":5, "media":["kind":"photo", "title":"照片"]]],
+                "has_more":true, "next_before":"249"])
         } else if path == "v1/actions" {
             precondition(method == "POST" && body?["request_id"] is String)
             switch body?["action"] as? String {
@@ -890,6 +896,9 @@ import Foundation
             draft.name = "新文件夹"; draft.includeGroups = true; draft.includedChatIDs = ["10"]
             let createdFolder = try await store.createTelegramFolder(draft:draft, requestID:UUID())
             check(createdFolder.folder_id == 6, "folder creation carries selected chats and filters")
+            let mediaPage = try await store.sharedMediaPage(chatID:"10", kind:"visual")
+            check(mediaPage.messages.first?.media?.kind == "photo" && mediaPage.next_before == "249",
+                  "shared media page carries a bounded next cursor")
             do {
                 try await store.sendAttachment(file, chatID:"20", caption:"", replyTo:nil) { _ in }
                 fatalError("cross-chat attachment")
