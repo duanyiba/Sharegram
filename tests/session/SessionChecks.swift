@@ -65,6 +65,8 @@ import Foundation
     static var heldChats: CheckedContinuation<Data, Error>?
     static var holdNextMessages = false
     static var heldMessages: CheckedContinuation<Data, Error>?
+    static var holdNextWatch = false
+    static var heldWatch: CheckedContinuation<Data, Error>?
     static var holdNextSend = false
     static var heldSend: CheckedContinuation<Data, Error>?
     static var holdNextContacts = false
@@ -471,6 +473,16 @@ import Foundation
                 Self.holdNextSend = false
                 data = try await withCheckedThrowingContinuation { Self.heldSend = $0 }
             } else { data = Self.sent }
+        } else if path.contains("/messages/watch") {
+            if Self.holdNextWatch {
+                Self.holdNextWatch = false
+                data = try await withCheckedThrowingContinuation { Self.heldWatch = $0 }
+            } else {
+                // Ordinary lifecycle tests keep using the existing foreground
+                // refresh. Cancellation of this wait ends with the chat scope.
+                try await Task.sleep(nanoseconds: 30_000_000_000)
+                throw CancellationError()
+            }
         } else if path.contains("/messages?") {
             let query = URLComponents(string: "https://isolated.invalid/" + path)?.queryItems ?? []
             let limit = Int(query.first(where: { $0.name == "limit" })?.value ?? "") ?? 50
@@ -657,10 +669,68 @@ import Foundation
         check(acceptedSticker && APIClient.stickerPosts == [APIClient.stickerID], "sticker submission uses a separate request field")
         check(store.messages[0].id == "101", "messages populate after successful load")
 
+        APIClient.holdNextWatch = true
+        store.open(chat)
+        await eventually("scoped watch starts") {
+            APIClient.heldWatch != nil && !store.loadingMessages && store.messages.first?.id == "101"
+        }
+        let watchFingerprint = String(repeating: "a", count: 64)
+        APIClient.holdNextWatch = true
+        APIClient.heldWatch?.resume(returning: APIClient.json([
+            "changed": true, "fingerprint": watchFingerprint,
+            "messages": [
+                ["id":"101", "chat_id":"10", "text":"Edited by watch", "outgoing":false, "date":1],
+                ["id":"102", "chat_id":"10", "text":"New by watch", "outgoing":false, "date":2]
+            ], "has_more": false
+        ]))
+        APIClient.heldWatch = nil
+        await eventually("watch applies scoped change and waits again") {
+            store.messages.last?.id == "102" && APIClient.heldWatch != nil
+        }
+        check(store.messages.first?.text == "Edited by watch" &&
+              APIClient.paths.contains("v1/chats/10/messages/watch?known=" + watchFingerprint),
+              "watch replaces edits and receives new messages with a scoped cursor")
+        APIClient.holdNextWatch = true
+        APIClient.heldWatch?.resume(returning: APIClient.json([
+            "changed": false, "fingerprint": watchFingerprint
+        ]))
+        APIClient.heldWatch = nil
+        await eventually("unchanged watch keeps waiting") { APIClient.heldWatch != nil }
+        check(store.messages.map(\.id) == ["101", "102"],
+              "an unchanged watch never clears the visible conversation")
+        await store.refreshCurrentChat()
+        check(store.messages.map(\.id) == ["101"],
+              "authoritative refresh can replace a watched page")
+        let watchRetryStart = APIClient.paths.count
+        APIClient.holdNextWatch = true
+        APIClient.heldWatch?.resume(returning: APIClient.json([
+            "changed": false, "fingerprint": watchFingerprint
+        ]))
+        APIClient.heldWatch = nil
+        await eventually("stale unchanged watch retries without cursor") {
+            APIClient.heldWatch != nil && APIClient.paths.dropFirst(watchRetryStart)
+                .contains("v1/chats/10/messages/watch")
+        }
+        check(store.messages.map(\.id) == ["101"],
+              "a changed local page invalidates an unchanged long-poll cursor")
+        APIClient.contentScope = "scope-after-watch"
+        await store.refreshStatus()
+        APIClient.heldWatch?.resume(returning: APIClient.json([
+            "changed": true, "fingerprint": String(repeating: "b", count: 64),
+            "messages": [["id":"103", "chat_id":"10", "text":"Stale watch", "outgoing":false, "date":3]],
+            "has_more": false
+        ]))
+        APIClient.heldWatch = nil
+        check(store.chat == nil && store.messages.isEmpty,
+              "a watch from the previous card scope cannot restore private messages")
+        APIClient.contentScope = "scope-initial"
+        await store.refreshStatus()
+
         APIClient.historyIDs = Array(1...320)
+        APIClient.holdNextWatch = true
         store.open(chat)
         await eventually("newest page before history pagination") {
-            !store.loadingMessages && store.messages.first?.id == "271"
+            !store.loadingMessages && store.messages.first?.id == "271" && APIClient.heldWatch != nil
         }
         check(store.hasMore && store.messages.count == 50,
               "initial history page advertises older rows")
@@ -694,6 +764,26 @@ import Foundation
         check(!store.messages.contains(where: { $0.id == "20" })
               && store.messages.first(where: { $0.id == "100" })?.text == "Older edit",
               "rotating older-page audit applies remote edits and deletions")
+
+        let auditWatchStart = APIClient.paths.count
+        let staleWatchRows: [[String: Any]] = Array((APIClient.historyIDs ?? []).suffix(50)).map { id in
+            ["id":String(id), "chat_id":"10", "text":id == 300 ? "Stale edit" : "Message \(id)",
+             "outgoing":false, "date":Double(id)]
+        }
+        APIClient.holdNextWatch = true
+        APIClient.heldWatch?.resume(returning: APIClient.json([
+            "changed":true, "fingerprint":String(repeating:"c", count:64),
+            "messages":staleWatchRows, "has_more":true
+        ]))
+        APIClient.heldWatch = nil
+        await eventually("older audit invalidates pending watch") {
+            APIClient.heldWatch != nil && APIClient.paths.dropFirst(auditWatchStart)
+                .contains("v1/chats/10/messages/watch")
+        }
+        check(store.messages.first(where: { $0.id == "300" })?.text == "Edited 300"
+              && !store.messages.contains(where: { $0.id == "20" }),
+              "a watch captured before older-page reconciliation cannot undo it")
+        APIClient.heldWatch?.resume(throwing: CancellationError()); APIClient.heldWatch = nil
 
         store.open(chat)
         await eventually("fresh history cursor for duplicate test") {

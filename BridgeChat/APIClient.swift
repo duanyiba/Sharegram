@@ -478,6 +478,12 @@ struct BlockedContactsReply: Decodable {
 struct ContactAddReply: Decodable { let contact: Contact }
 struct ContactChatReply: Decodable { let chat: Chat }
 struct MessagesReply: Decodable { let messages: [Message]; let has_more: Bool }
+struct MessageWatchReply: Decodable {
+    let changed: Bool
+    let fingerprint: String
+    let messages: [Message]?
+    let has_more: Bool?
+}
 struct SharedMediaPage: Decodable {
     let messages: [Message]
     let has_more: Bool
@@ -734,9 +740,11 @@ final class APIClient: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
         // A loaded message page can exceed 2 MiB with long Telegram text even
         // after inline media previews are bounded. This also covers an older
         // page with a validated before cursor; other endpoints keep 2 MiB.
-        let messagePage = method == "GET" && path.range(
+        let messagePage = method == "GET" && (path.range(
             of: "^v1/chats/-?[0-9]{1,16}/messages\\?(before=[1-9][0-9]{0,15}&)?limit=([1-9][0-9]{0,2})$",
-            options: .regularExpression) != nil
+            options: .regularExpression) != nil || path.range(
+            of: "^v1/chats/-?[0-9]{1,16}/messages/watch(\\?known=[0-9a-f]{64})?$",
+            options: .regularExpression) != nil)
         guard data.count <= (messagePage ? 8 : 2) * 1024 * 1024 else {
             throw APIError(status: 0, message: "服务器响应过大。")
         }

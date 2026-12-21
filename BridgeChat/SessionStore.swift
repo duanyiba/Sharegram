@@ -57,12 +57,16 @@ struct CustomEmojiArtwork {
     private var epoch = 0
     private var foreground = false
     private var poller: Task<Void, Never>?
+    private var messageWatcher: Task<Void, Never>?
+    private var messageWatchID: UUID?
+    private var messageWatchHealthy = false
     private var openChatListPoller: Task<Void, Never>?
     private var openChatListPollID: UUID?
     private var lastOpenChatListPollAt: TimeInterval = 0
     private var expiryTask: Task<Void, Never>?
     private var deadline: TimeInterval?
     private var messageLimit = 50
+    private var messageFetchRevision = 0
     private var lastFullMessagesAt: TimeInterval = 0
     private var lastOlderReconciliationAt: TimeInterval = 0
     private var olderAuditCursor: Int64?
@@ -122,6 +126,7 @@ struct CustomEmojiArtwork {
     func foregroundChanged(_ active: Bool) {
         foreground = active
         poller?.cancel()
+        if !active { cancelMessageWatch() }
         cancelOpenChatListPoll()
         if !active {
             epoch += 1
@@ -445,6 +450,7 @@ struct CustomEmojiArtwork {
             auth?.content_scope != reply.content_scope || auth?.hasContentContract != reply.hasContentContract)
         if assignmentChanged {
             epoch += 1; resumeChatID = nil
+            cancelMessageWatch()
             cancelOpenChatListPoll()
             cancelLicenseRenewal(); expiryValidationRequest = nil
             cancelChatAction()
@@ -484,6 +490,7 @@ struct CustomEmojiArtwork {
         let nextPhase: Phase = reply.canChat ? .ready : .waiting
         if nextPhase != .ready {
             if phase == .ready { epoch += 1; busyOperation = nil; busy = false }
+            cancelMessageWatch()
             cancelOpenChatListPoll()
             chatSelection = UUID()
             clearContactContent()
@@ -535,6 +542,7 @@ struct CustomEmojiArtwork {
 
     func open(_ selected: Chat) {
         guard phase == .ready, auth?.canChat == true else { return }
+        cancelMessageWatch()
         jumpMessageID = nil
         clearSearch()
         chatSelection = UUID()
@@ -547,10 +555,12 @@ struct CustomEmojiArtwork {
         olderAuditCursor = nil
         lastCommunityAt = 0
         visibleIDs = []; sentReadIDs = []
+        startMessageWatch()
         Task { await refreshCurrentChat() }
     }
     func back() {
         if let previous = previousChats.popLast() { open(previous); return }
+        cancelMessageWatch()
         jumpMessageID = nil
         chatSelection = UUID()
         chat = nil; messages = []; lastFullMessagesAt = 0; lastCommunityAt = 0
@@ -1012,6 +1022,7 @@ struct CustomEmojiArtwork {
             return
         }
         let requestID = UUID(), requestEpoch = epoch, selection = chatSelection
+        messageFetchRevision += 1
         messagesRequest = requestID; loadingMessages = true; loadingOlderMessages = true
         defer { finishMessageRequest(requestID, older: true) }
         do {
@@ -1039,9 +1050,113 @@ struct CustomEmojiArtwork {
         guard id.range(of: "^-?[0-9]{1,16}$", options: .regularExpression) != nil else { throw APIError(status: 0, message: "会话标识无效。") }
         return "v1/chats/" + id
     }
+    private func cancelMessageWatch() {
+        messageWatcher?.cancel()
+        messageWatcher = nil
+        messageWatchID = nil
+        messageWatchHealthy = false
+    }
+    private func currentMessageWatch(_ id: UUID, chatID: String, selection: UUID,
+                                     requestEpoch: Int, identity: ContentIdentity) -> Bool {
+        foreground && phase == .ready && auth?.contentIdentity == identity &&
+        epoch == requestEpoch && chatSelection == selection && chat?.id == chatID &&
+        messageWatchID == id
+    }
+    private func startMessageWatch() {
+        guard foreground, phase == .ready, auth?.canChat == true,
+              let selected = chat, let identity = auth?.contentIdentity,
+              messageWatcher == nil else { return }
+        let watchID = UUID(), selection = chatSelection, requestEpoch = epoch
+        messageWatchID = watchID
+        messageWatchHealthy = false
+        messageWatcher = Task { [weak self] in
+            guard let self = self else { return }
+            defer {
+                if self.messageWatchID == watchID {
+                    self.messageWatcher = nil
+                    self.messageWatchID = nil
+                    self.messageWatchHealthy = false
+                }
+            }
+            var known: String?
+            var failures = 0
+            while !Task.isCancelled && self.currentMessageWatch(watchID, chatID: selected.id,
+                                                                  selection: selection,
+                                                                  requestEpoch: requestEpoch,
+                                                                  identity: identity) {
+                do {
+                    let suffix = known.map { "?known=" + $0 } ?? ""
+                    let fetchRevision = self.messageFetchRevision
+                    let reply: MessageWatchReply = try await self.authorized(
+                        try self.chatPath(selected.id) + "/messages/watch" + suffix)
+                    guard !Task.isCancelled,
+                          self.currentMessageWatch(watchID, chatID: selected.id,
+                                                   selection: selection, requestEpoch: requestEpoch,
+                                                   identity: identity) else { return }
+                    guard reply.fingerprint.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil else {
+                        throw APIError(status: 502, message: "消息同步标识无效。")
+                    }
+                    // A newer normal refresh or older-page audit may have
+                    // completed while the watch was waiting. Drop either kind
+                    // of stale reply, including changed=false, and restart
+                    // without its old fingerprint.
+                    if self.loadingMessages || self.messageFetchRevision != fetchRevision {
+                        while self.loadingMessages && !Task.isCancelled &&
+                              self.currentMessageWatch(watchID, chatID: selected.id,
+                                                       selection: selection, requestEpoch: requestEpoch,
+                                                       identity: identity) {
+                            try await Task.sleep(nanoseconds: 200_000_000)
+                        }
+                        known = nil
+                        continue
+                    }
+                    if reply.changed {
+                        guard let page = reply.messages, let more = reply.has_more,
+                              self.validMessagePage(MessagesReply(messages: page, has_more: more),
+                                                    chatID: selected.id, limit: 50) else {
+                            throw APIError(status: 502, message: "消息同步页面无效。")
+                        }
+                        if let first = page.first.flatMap({ Int64($0.id) }) {
+                            let existing = Set(self.messages.map(\.id))
+                            let connected = self.messages.isEmpty || !Set(page.map(\.id)).isDisjoint(with: existing)
+                            let older = connected ? self.messages.filter { (Int64($0.id) ?? 0) < first } : []
+                            self.messages = older + page
+                            if older.isEmpty { self.hasMore = more }
+                        } else {
+                            self.messages = []
+                            self.hasMore = false
+                        }
+                        self.lastFullMessagesAt = ProcessInfo.processInfo.systemUptime
+                    } else {
+                        guard known == reply.fingerprint, reply.messages == nil,
+                              reply.has_more == nil else {
+                            throw APIError(status: 502, message: "消息同步状态无效。")
+                        }
+                    }
+                    known = reply.fingerprint
+                    self.messageWatchHealthy = true
+                    failures = 0
+                } catch {
+                    guard !Task.isCancelled,
+                          self.currentMessageWatch(watchID, chatID: selected.id,
+                                                   selection: selection, requestEpoch: requestEpoch,
+                                                   identity: identity) else { return }
+                    // The existing foreground refresh remains active until a
+                    // scoped watch succeeds again. Never reuse an uncertain cursor.
+                    self.messageWatchHealthy = false
+                    known = nil
+                    failures = min(failures + 1, 10)
+                    do { try await Task.sleep(nanoseconds: UInt64(min(30, failures * 3)) * 1_000_000_000) }
+                    catch { return }
+                }
+            }
+        }
+    }
     func pollCurrentChat() async throws {
         let recentFull = lastFullMessagesAt > 0 && ProcessInfo.processInfo.systemUptime - lastFullMessagesAt < 15
-        try await refreshMessages(latestOnly: recentFull)
+        let incoming = Set(messages.filter { !$0.outgoing }.map(\.id))
+        let needsRead = !visibleIDs.intersection(incoming).subtracting(sentReadIDs).isEmpty
+        if !messageWatchHealthy || needsRead { try await refreshMessages(latestOnly: recentFull) }
         if !loadingMessages, messages.count > messageLimit,
            ProcessInfo.processInfo.systemUptime - lastOlderReconciliationAt >= 60,
            messages.first != nil {
@@ -1070,6 +1185,7 @@ struct CustomEmojiArtwork {
         guard phase == .ready, auth?.canChat == true, let selected = chat, !loadingMessages,
               let identity = auth?.contentIdentity else { return }
         let requestID = UUID(), requestEpoch = epoch, selection = chatSelection
+        messageFetchRevision += 1
         var limit = latestOnly ? min(50, messageLimit) : messageLimit
         messagesRequest = requestID; loadingMessages = true
         defer { finishMessageRequest(requestID) }
@@ -1143,6 +1259,7 @@ struct CustomEmojiArtwork {
         let upper = (olderAuditCursor ?? 0) > oldest && (olderAuditCursor ?? 0) <= newest
             ? olderAuditCursor! : newest
         let requestID = UUID(), requestEpoch = epoch, selection = chatSelection
+        messageFetchRevision += 1
         messagesRequest = requestID; loadingMessages = true
         defer { finishMessageRequest(requestID) }
         let page: MessagesReply = try await authorized(try chatPath(selected.id)
@@ -2053,6 +2170,7 @@ struct CustomEmojiArtwork {
     }
     private func signOutLocal() {
         epoch += 1; TokenVault.clear(); token = nil; api?.cancel(); api = nil
+        cancelMessageWatch()
         cancelOpenChatListPoll()
         authorizationRevision += 1; expiryValidationRequest = nil; cancelLicenseRenewal()
         cancelChatAction()
