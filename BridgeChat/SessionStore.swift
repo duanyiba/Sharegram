@@ -1203,6 +1203,146 @@ struct CustomEmojiArtwork {
         if chat?.id == id, selection == chatSelection { lastCommunityAt = ProcessInfo.processInfo.systemUptime }
         return info
     }
+    func forumTopics(chatID: String, query: String = "", offset: ForumTopicOffset? = nil,
+                     limit: Int = 30) async throws -> ForumTopicsReply {
+        try Task.checkCancellation()
+        guard foreground, phase == .ready, auth?.canUseCommunities == true,
+              chat?.id == chatID, chat?.isGroup == true, chatID.hasPrefix("-"),
+              (1...50).contains(limit), query.utf16.count <= 100 else { throw CancellationError() }
+        let requestEpoch = epoch, selection = chatSelection, identity = auth?.contentIdentity
+        var body: [String: Any] = ["chat_id": chatID, "limit": limit]
+        if !query.isEmpty { body["query"] = query }
+        if let offset {
+            body["offset_date"] = offset.offset_date
+            body["offset_message_id"] = offset.offset_message_id
+            body["offset_topic_id"] = offset.offset_topic_id
+        }
+        let reply: ForumTopicsReply = try await authorized("v1/chats/topics", method: "POST", body: body)
+        try Task.checkCancellation()
+        guard requestEpoch == epoch, selection == chatSelection, identity == auth?.contentIdentity,
+              foreground, chat?.id == chatID, reply.topics.count <= limit,
+              Set(reply.topics.map(\.id)).count == reply.topics.count,
+              reply.topics.allSatisfy({ $0.id > 0 && $0.id <= Int(Int32.max) && !$0.name.isEmpty }) else {
+            throw CancellationError()
+        }
+        return reply
+    }
+    func forumMessages(chatID: String, topicID: Int, before: String? = nil,
+                       limit: Int = 30) async throws -> MessagesReply {
+        try Task.checkCancellation()
+        guard foreground, phase == .ready, auth?.canUseCommunities == true,
+              chat?.id == chatID, chat?.isGroup == true, chatID.hasPrefix("-"),
+              topicID > 0, topicID <= Int(Int32.max), (1...50).contains(limit),
+              before.map({ validMessageID($0) }) ?? true else { throw CancellationError() }
+        let requestEpoch = epoch, selection = chatSelection, identity = auth?.contentIdentity
+        var body: [String: Any] = ["chat_id": chatID, "topic_id": topicID, "limit": limit]
+        if let before { body["before"] = before }
+        let reply: MessagesReply = try await authorized("v1/chats/topics/messages", method: "POST", body: body)
+        try Task.checkCancellation()
+        guard requestEpoch == epoch, selection == chatSelection, identity == auth?.contentIdentity,
+              foreground, chat?.id == chatID, reply.messages.count <= limit,
+              reply.messages.allSatisfy({ $0.chat_id == chatID && $0.topic_id == topicID && validMessageID($0.id) }),
+              Set(reply.messages.map(\.id)).count == reply.messages.count else { throw CancellationError() }
+        return reply
+    }
+    func sendForumText(chatID: String, topicID: Int, text: String,
+                       requestID: UUID) async throws -> Message {
+        try Task.checkCancellation()
+        guard foreground, phase == .ready, auth?.canUseCommunities == true,
+              let selected = chat, selected.id == chatID, selected.isGroup && selected.canCompose,
+              topicID > 0, topicID <= Int(Int32.max),
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              text.utf16.count <= 4096 else { throw CancellationError() }
+        let requestEpoch = epoch, selection = chatSelection, identity = auth?.contentIdentity
+        let result: Message = try await authorized(try chatPath(chatID) + "/messages", method: "POST",
+            body: ["text": text, "topic_id": topicID,
+                   "request_id": requestID.uuidString.lowercased()])
+        try Task.checkCancellation()
+        guard requestEpoch == epoch, selection == chatSelection, identity == auth?.contentIdentity,
+              foreground, chat?.id == chatID, result.chat_id == chatID, result.outgoing,
+              result.topic_id.map({ $0 == topicID }) ?? true else { throw CancellationError() }
+        return result
+    }
+    func botCommands(chatID: String) async throws -> [BotCommand] {
+        try Task.checkCancellation()
+        guard foreground, phase == .ready, auth?.canChat == true, chat?.id == chatID else {
+            throw CancellationError()
+        }
+        let requestEpoch = epoch, selection = chatSelection, identity = auth?.contentIdentity
+        let reply: BotCommandsReply = try await authorized("v1/bots/commands", method: "POST",
+                                                            body: ["chat_id": chatID])
+        try Task.checkCancellation()
+        guard foreground, requestEpoch == epoch, selection == chatSelection,
+              identity == auth?.contentIdentity, chat?.id == chatID,
+              reply.commands.count <= 100,
+              Set(reply.commands.map(\.command)).count == reply.commands.count,
+              reply.commands.allSatisfy({ $0.command.hasPrefix("/") && $0.command.utf16.count <= 64 }) else {
+            throw CancellationError()
+        }
+        return reply.commands
+    }
+    func botCallback(chatID: String, messageID: String, row: Int, column: Int,
+                     requestID: UUID) async throws -> BotCallbackReply {
+        try Task.checkCancellation()
+        guard foreground, phase == .ready, auth?.canChat == true, chat?.id == chatID,
+              validMessageID(messageID), row >= 0, column >= 0,
+              let message = messages.first(where: { $0.chat_id == chatID && $0.id == messageID }),
+              message.bot_keyboard?.rows.joined().contains(where: {
+                  $0.row == row && $0.column == column && $0.kind == "callback"
+              }) == true else {
+            throw CancellationError()
+        }
+        let requestEpoch = epoch, selection = chatSelection, identity = auth?.contentIdentity
+        let reply: BotCallbackReply = try await authorized("v1/bots/callback", method: "POST",
+            body: ["chat_id": chatID, "message_id": messageID, "row": row,
+                   "column": column, "request_id": requestID.uuidString.lowercased()])
+        try Task.checkCancellation()
+        guard reply.ok, foreground, requestEpoch == epoch, selection == chatSelection,
+              identity == auth?.contentIdentity, chat?.id == chatID else { throw CancellationError() }
+        return reply
+    }
+    func inlineBotQuery(chatID: String, username: String, query: String,
+                        offset: String = "", topicID: Int? = nil) async throws -> InlineBotReply {
+        try Task.checkCancellation()
+        guard foreground, phase == .ready, auth?.canChat == true, chat?.id == chatID,
+              username.range(of: "^[A-Za-z][A-Za-z0-9_]{4,31}$", options: .regularExpression) != nil,
+              query.utf16.count <= 256, offset.utf16.count <= 128,
+              topicID.map({ $0 > 0 && $0 <= Int(Int32.max) }) ?? true else { throw CancellationError() }
+        let requestEpoch = epoch, selection = chatSelection, identity = auth?.contentIdentity
+        var body: [String: Any] = ["chat_id": chatID, "bot_username": username, "query": query]
+        if !offset.isEmpty { body["offset"] = offset }
+        if let topicID { body["topic_id"] = topicID }
+        let reply: InlineBotReply = try await authorized("v1/bots/inline/query", method: "POST", body: body)
+        try Task.checkCancellation()
+        guard foreground, requestEpoch == epoch, selection == chatSelection,
+              identity == auth?.contentIdentity, chat?.id == chatID,
+              reply.results.count <= 50,
+              Set(reply.results.map(\.token)).count == reply.results.count,
+              reply.results.allSatisfy({ $0.token.range(of: "^[A-Za-z0-9_-]{32}$", options: .regularExpression) != nil }) else {
+            throw CancellationError()
+        }
+        return reply
+    }
+    func sendInlineBotResult(chatID: String, token: String, requestID: UUID,
+                             topicID: Int? = nil) async throws -> Message {
+        try Task.checkCancellation()
+        guard foreground, phase == .ready, auth?.canChat == true,
+              let selected = chat, selected.id == chatID, selected.canCompose,
+              token.range(of: "^[A-Za-z0-9_-]{32}$", options: .regularExpression) != nil,
+              topicID.map({ $0 > 0 && $0 <= Int(Int32.max) }) ?? true else { throw CancellationError() }
+        let requestEpoch = epoch, selection = chatSelection, identity = auth?.contentIdentity
+        var body: [String: Any] = ["chat_id": chatID, "token": token,
+                                   "request_id": requestID.uuidString.lowercased()]
+        if let topicID { body["topic_id"] = topicID }
+        let result: Message = try await authorized("v1/bots/inline/send", method: "POST", body: body)
+        try Task.checkCancellation()
+        guard foreground, requestEpoch == epoch, selection == chatSelection,
+              identity == auth?.contentIdentity, chat?.id == chatID,
+              result.chat_id == chatID, result.outgoing,
+              topicID.map({ result.topic_id == $0 }) ?? true else { throw CancellationError() }
+        await refreshCurrentChat()
+        return result
+    }
     func groupMembers(_ id: String, query: String) async throws -> [Contact] {
         guard auth?.canUseCommunities == true, id.hasPrefix("-") else { throw CancellationError() }
         let result: GroupMembers = try await authorized("v1/chats/members", method: "POST",
@@ -1552,6 +1692,62 @@ struct CustomEmojiArtwork {
               identity == auth?.contentIdentity, chat?.id == chatID else { throw CancellationError() }
         await refreshCurrentChat()
         return response
+    }
+
+    func createQuiz(chatID: String, question: String, options: [String],
+                    anonymous: Bool, correctOption: Int, explanation: String,
+                    requestID: UUID) async throws -> ActionResult {
+        try Task.checkCancellation()
+        guard foreground, phase == .ready, auth?.canChat == true,
+              let selected = chat, selected.id == chatID, selected.canCompose,
+              selected.isGroup || selected.isChannel,
+              options.indices.contains(correctOption) else { throw CancellationError() }
+        let selection = chatSelection, identity = auth?.contentIdentity
+        let body: [String: Any] = ["action": "create_quiz", "chat_id": chatID,
+                                   "request_id": requestID.uuidString.lowercased(),
+                                   "question": question, "options": options,
+                                   "anonymous": anonymous,
+                                   "correct_option_ids": [correctOption],
+                                   "explanation": explanation]
+        let response: ActionResult = try await authorized("v1/actions", method: "POST", body: body)
+        try Task.checkCancellation()
+        guard response.ok, foreground, phase == .ready, chatSelection == selection,
+              identity == auth?.contentIdentity, chat?.id == chatID else { throw CancellationError() }
+        await refreshCurrentChat()
+        return response
+    }
+
+    private func sendStructuredMessage(chatID: String, action: String, fields: [String: Any],
+                                       requestID: UUID) async throws -> ActionResult {
+        try Task.checkCancellation()
+        guard foreground, phase == .ready, auth?.canChat == true,
+              let selected = chat, selected.id == chatID, selected.canCompose,
+              action == "send_contact" || action == "send_location" else { throw CancellationError() }
+        let selection = chatSelection, identity = auth?.contentIdentity
+        var body = fields
+        body["action"] = action
+        body["chat_id"] = chatID
+        body["request_id"] = requestID.uuidString.lowercased()
+        let response: ActionResult = try await authorized("v1/actions", method: "POST", body: body)
+        try Task.checkCancellation()
+        guard response.ok, foreground, phase == .ready, chatSelection == selection,
+              identity == auth?.contentIdentity, chat?.id == chatID else { throw CancellationError() }
+        await refreshCurrentChat()
+        return response
+    }
+
+    func sendContactCard(chatID: String, firstName: String, lastName: String,
+                         phoneNumber: String, requestID: UUID) async throws -> ActionResult {
+        try await sendStructuredMessage(chatID: chatID, action: "send_contact",
+                                        fields: ["first_name": firstName, "last_name": lastName,
+                                                 "phone_number": phoneNumber], requestID: requestID)
+    }
+
+    func sendStaticLocation(chatID: String, latitude: Double, longitude: Double,
+                            requestID: UUID) async throws -> ActionResult {
+        try await sendStructuredMessage(chatID: chatID, action: "send_location",
+                                        fields: ["latitude": latitude, "longitude": longitude],
+                                        requestID: requestID)
     }
 
     func openSavedMessages(from chatID: String) async throws {

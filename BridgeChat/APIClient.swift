@@ -206,6 +206,8 @@ struct Message: Decodable, Identifiable {
     var edit_kind: String? = nil
     var edited: Bool? = nil
     var forwarded: Bool? = nil
+    var topic_id: Int? = nil
+    var bot_keyboard: BotKeyboard? = nil
     init(id: String, chat_id: String, text: String, outgoing: Bool, date: Double, status: String?,
          is_read: Bool? = nil, sticker: Sticker? = nil, emoji_only: Bool? = nil,
          sender: Contact? = nil, reply: MessageQuote? = nil,
@@ -256,6 +258,7 @@ struct Community: Decodable {
     let online_count: Int?
     let is_channel: Bool
     let is_group: Bool
+    let is_forum: Bool?
     let is_member: Bool
     let can_send: Bool
     let can_join: Bool
@@ -354,6 +357,7 @@ struct ActionResult: Decodable {
     let chat: Chat?
     let pending: Bool?
     let message_id: String?
+    let text: String?
 }
 struct ChunkResult: Decodable { let ok: Bool; let next_offset: Int }
 struct MediaRangeReply: Decodable {
@@ -430,6 +434,59 @@ struct BlockedContactsReply: Decodable {
 struct ContactAddReply: Decodable { let contact: Contact }
 struct ContactChatReply: Decodable { let chat: Chat }
 struct MessagesReply: Decodable { let messages: [Message]; let has_more: Bool }
+struct ForumTopicOffset: Decodable {
+    let offset_date: Int
+    let offset_message_id: String
+    let offset_topic_id: Int
+}
+struct ForumTopic: Decodable, Identifiable {
+    let id: Int
+    let name: String
+    let is_general: Bool
+    let is_closed: Bool
+    let unread_count: Int
+    let last_message: String
+}
+struct ForumTopicsReply: Decodable {
+    let topics: [ForumTopic]
+    let next_offset: ForumTopicOffset?
+}
+struct BotKeyboardButton: Decodable, Identifiable {
+    let text: String
+    let kind: String
+    let row: Int
+    let column: Int
+    let url: String?
+    let value: String?
+    var id: String { "\(row):\(column)" }
+}
+struct BotKeyboard: Decodable {
+    let kind: String
+    let rows: [[BotKeyboardButton]]
+}
+struct BotCommand: Decodable, Identifiable {
+    let command: String
+    let description: String
+    var id: String { command }
+}
+struct BotCommandsReply: Decodable { let commands: [BotCommand] }
+struct BotCallbackReply: Decodable {
+    let ok: Bool
+    let text: String
+    let show_alert: Bool
+    let url: String?
+}
+struct InlineBotResult: Decodable, Identifiable {
+    let token: String
+    let kind: String
+    let title: String
+    let description: String
+    var id: String { token }
+}
+struct InlineBotReply: Decodable {
+    let results: [InlineBotResult]
+    let next_offset: String
+}
 struct SearchMessage: Decodable, Identifiable {
     let chat: Chat
     let message: Message

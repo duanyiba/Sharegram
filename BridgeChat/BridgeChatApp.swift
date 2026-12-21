@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import MapKit
 
 @main @MainActor struct BridgeChatApp: App {
     @StateObject private var store = SessionStore()
@@ -984,6 +985,9 @@ struct ChatScreen: View {
     @State private var attachment: AttachmentSource?
     @State private var showMedia = false
     @State private var showPollComposer = false
+    @State private var showForumTopics = false
+    @State private var showContactComposer = false
+    @State private var showLocationComposer = false
     @State private var openedMedia: Message?
     @State private var plan: MessagePlan?
     @State private var editing: Message?
@@ -993,6 +997,19 @@ struct ChatScreen: View {
     @State private var deletePrompt = false
     @State private var reacting: Message?
     @State private var reactionBusy = false
+    @State private var translating: Message?
+    @State private var translatingID: String?
+    @State private var translatedMessages = [String: TranslationDisplay]()
+    @State private var botCommands = [BotCommand]()
+    @State private var botCallbackID: String?
+    @State private var botCallbackRequests = [String: UUID]()
+    @State private var botLinkPrompt: URL?
+    @State private var inlineReply: InlineBotReply?
+    @State private var inlineLoading = false
+    @State private var inlineError: String?
+    @State private var inlineGeneration = UUID()
+    @State private var inlineSendToken: String?
+    @State private var inlineSendRequests = [String: UUID]()
     @State private var operationNotice: String?
     @State private var selecting = false
     @State private var selectedIDs = Set<String>()
@@ -1125,6 +1142,9 @@ struct ChatScreen: View {
                     if let target = editing { editBanner(target) }
                     if let target = replying { replyBanner(target) }
                     if editing == nil, let token = activeMention { suggestionsList(token) }
+                    if editing == nil, inlineReply != nil || inlineLoading || inlineError != nil {
+                        inlineBotResults
+                    }
                     composer
                 } else {
                     Button { groupProfile = true } label: {
@@ -1192,10 +1212,17 @@ struct ChatScreen: View {
             guard !isPrivateChat, scenePhase == .active else { return }
             if let info = try? await store.community(chat.id), !Task.isCancelled { community = info }
         }
+        .task(id: chat.id) {
+            guard scenePhase == .active else { return }
+            botCommands = (try? await store.botCommands(chatID: chat.id)) ?? []
+        }
+        .task(id: text) { await updateInlineQuery() }
         .onChange(of: composerFocused) { if $0 { showingStickers = false } }
         .onAppear { viewIsActive = true }
         .onDisappear {
             viewIsActive = false; visibleLifecycle = UUID(); store.replaceVisible([])
+            translatedMessages.removeAll(); translating = nil; translatingID = nil
+            inlineGeneration = UUID(); inlineReply = nil; inlineLoading = false; inlineError = nil
             if !coveringMessages { clearDraft() }
         }
         .onChange(of: scenePhase) {
@@ -1203,6 +1230,10 @@ struct ChatScreen: View {
                 viewIsActive = false; visibleLifecycle = UUID(); showingProfile = false
                 endSelection(); plan = nil; deleting = []; deletePrompt = false
                 attachment = nil; openedMedia = nil; showMedia = false; showPollComposer = false
+                showForumTopics = false
+                showContactComposer = false; showLocationComposer = false
+                translatedMessages.removeAll(); translating = nil; translatingID = nil
+                inlineGeneration = UUID(); inlineReply = nil; inlineLoading = false; inlineError = nil
                 clearDraft(); store.replaceVisible([])
             } else if $0 == .active {
                 viewIsActive = true
@@ -1294,6 +1325,112 @@ struct ChatScreen: View {
                     .foregroundColor(text.utf16.count > composerLimit ? .red : .secondary).frame(maxWidth: .infinity, alignment: .trailing)
             }
         }.padding(.horizontal, 12).padding(.top, 7).padding(.bottom, 8)
+    }
+    private var inlineBotResults: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if inlineLoading { ProgressView("正在搜索机器人结果…").font(.footnote) }
+            if let inlineError {
+                Button("内联搜索失败，点此重试：\(inlineError)") {
+                    Task { await updateInlineQuery(immediate: true) }
+                }.font(.footnote).lineLimit(2)
+            }
+            if let reply = inlineReply {
+                if reply.results.isEmpty && !inlineLoading {
+                    Text("没有内联结果").font(.footnote).foregroundColor(.secondary)
+                }
+                ScrollView(.vertical) {
+                    LazyVStack(spacing: 4) {
+                        ForEach(reply.results) { result in
+                            Button { sendInlineResult(result) } label: {
+                                HStack(spacing: 9) {
+                                    Image(systemName: "bolt.horizontal.circle").foregroundColor(ChatTheme.accent)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(result.title).font(.subheadline.weight(.medium)).lineLimit(1)
+                                        if !result.description.isEmpty {
+                                            Text(result.description).font(.caption).foregroundColor(.secondary).lineLimit(2)
+                                        }
+                                    }
+                                    Spacer(minLength: 0)
+                                    if inlineSendToken == result.token { ProgressView() }
+                                }.frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(.horizontal, 9).padding(.vertical, 6)
+                            }.buttonStyle(.plain).disabled(!canCompose || inlineSendToken != nil)
+                        }
+                        if !reply.next_offset.isEmpty {
+                            Button("更多结果") { Task { await loadMoreInlineResults() } }
+                                .frame(maxWidth: .infinity, minHeight: 38)
+                                .disabled(inlineLoading)
+                        }
+                    }
+                }.frame(maxHeight: 180)
+            }
+        }.padding(8).modifier(GlassSurface(radius: 17)).padding(.horizontal, 12)
+    }
+    private var inlineQueryParts: (username: String, query: String)? {
+        guard text.hasPrefix("@"), let space = text.firstIndex(of: " ") else { return nil }
+        let username = String(text[text.index(after: text.startIndex)..<space])
+        guard username.range(of: "^[A-Za-z][A-Za-z0-9_]{4,31}$", options: .regularExpression) != nil else { return nil }
+        let query = String(text[text.index(after: space)...])
+        guard query.utf16.count <= 256 else { return nil }
+        return (username, query)
+    }
+    private func updateInlineQuery(immediate: Bool = false) async {
+        inlineGeneration = UUID()
+        let generation = inlineGeneration
+        inlineReply = nil; inlineError = nil; inlineLoading = false
+        guard let input = inlineQueryParts, editing == nil, writable,
+              scenePhase == .active, store.chat?.id == chat.id else { return }
+        if !immediate {
+            do { try await Task.sleep(nanoseconds: 350_000_000) } catch { return }
+        }
+        guard !Task.isCancelled, generation == inlineGeneration, inlineQueryParts != nil,
+              scenePhase == .active, store.chat?.id == chat.id else { return }
+        inlineLoading = true
+        do {
+            let reply = try await store.inlineBotQuery(chatID: chat.id, username: input.username,
+                                                        query: input.query)
+            guard !Task.isCancelled, generation == inlineGeneration, scenePhase == .active,
+                  store.chat?.id == chat.id else { return }
+            inlineReply = reply
+        } catch {
+            if !(error is CancellationError), generation == inlineGeneration { inlineError = error.localizedDescription }
+        }
+        if generation == inlineGeneration { inlineLoading = false }
+    }
+    private func loadMoreInlineResults() async {
+        guard !inlineLoading, let reply = inlineReply, !reply.next_offset.isEmpty,
+              let input = inlineQueryParts, scenePhase == .active else { return }
+        let generation = inlineGeneration
+        inlineLoading = true
+        do {
+            let next = try await store.inlineBotQuery(chatID: chat.id, username: input.username,
+                                                       query: input.query, offset: reply.next_offset)
+            guard !Task.isCancelled, generation == inlineGeneration, store.chat?.id == chat.id else { return }
+            let existing = Set(reply.results.map(\.token))
+            inlineReply = InlineBotReply(results: reply.results + next.results.filter { !existing.contains($0.token) },
+                                         next_offset: next.next_offset)
+        } catch {
+            if !(error is CancellationError), generation == inlineGeneration { inlineError = error.localizedDescription }
+        }
+        if generation == inlineGeneration { inlineLoading = false }
+    }
+    private func sendInlineResult(_ result: InlineBotResult) {
+        guard canCompose, inlineSendToken == nil, inlineReply?.results.contains(where: { $0.token == result.token }) == true,
+              scenePhase == .active else { return }
+        let requestID = inlineSendRequests[result.token] ?? UUID()
+        inlineSendRequests[result.token] = requestID
+        inlineSendToken = result.token
+        let originalText = text, generation = inlineGeneration
+        Task {
+            defer { inlineSendToken = nil }
+            do {
+                _ = try await store.sendInlineBotResult(chatID: chat.id, token: result.token, requestID: requestID)
+                inlineSendRequests.removeValue(forKey: result.token)
+                if generation == inlineGeneration, text == originalText {
+                    text = ""; composerFocused = false; inlineReply = nil
+                }
+            } catch { showError(error) }
+        }
     }
     private func startsDay(at index: Int) -> Bool {
         index == 0 || !Calendar.current.isDate(Date(timeIntervalSince1970: store.messages[index - 1].date), inSameDayAs: Date(timeIntervalSince1970: store.messages[index].date))
@@ -4063,10 +4200,23 @@ private struct MessagePlan: Identifiable {
     }
 }
 
+private struct TranslationDisplay {
+    let source: String
+    let language: String
+    let text: String
+}
+
+private struct TranslationLanguage: Identifiable {
+    let code: String
+    let label: String
+    var id: String { code }
+}
+
 private extension ChatScreen {
     var coveringMessages: Bool {
         showingProfile || groupProfile || memberProfile != nil || quoteID != nil || showMedia ||
-        openedMedia != nil || attachment != nil || showPollComposer || plan != nil || reacting != nil || deletePrompt
+        openedMedia != nil || attachment != nil || showPollComposer || showForumTopics || showContactComposer ||
+        showLocationComposer || plan != nil || reacting != nil || deletePrompt
     }
     func pauseReading() {
         composerFocused = false; showingStickers = false
@@ -4078,6 +4228,12 @@ private extension ChatScreen {
             Button { attach(.camera) } label: { Label("拍照", systemImage: "camera") }
             Button { attach(.document) } label: { Label("文件", systemImage: "doc") }
             Button { attach(.voice) } label: { Label("语音消息", systemImage: "mic") }
+            Button { pauseReading(); showContactComposer = true } label: {
+                Label("联系人名片", systemImage: "person.crop.rectangle")
+            }
+            Button { pauseReading(); showLocationComposer = true } label: {
+                Label("位置", systemImage: "mappin.and.ellipse")
+            }
             if !isPrivateChat {
                 Button { pauseReading(); showPollComposer = true } label: {
                     Label("投票", systemImage: "chart.bar.xaxis")
@@ -4098,6 +4254,25 @@ private extension ChatScreen {
             } label: { Label("刷新消息", systemImage: "arrow.clockwise") }
                 .disabled(store.loadingMessages)
             Button { pauseReading(); showMedia = true } label: { Label("媒体与文件", systemImage: "photo.on.rectangle.angled") }
+            if chat.isGroup && community?.is_forum == true {
+                Button { pauseReading(); showForumTopics = true } label: {
+                    Label("论坛话题", systemImage: "text.bubble")
+                }
+            }
+            if !botCommands.isEmpty && writable {
+                Menu("机器人命令") {
+                    ForEach(botCommands) { command in
+                        Button("\(command.command)  \(command.description)") {
+                            text = command.command + " "
+                            cursor = text.utf16.count
+                            composerSelection = NSRange(location: cursor, length: 0)
+                            requestedCaret = cursor
+                            showingStickers = false
+                            composerFocused = true
+                        }
+                    }
+                }
+            }
             if store.auth?.licenseKind == .timed {
                 Button { presentPlan(.bookmarks) } label: { Label("本会话收藏", systemImage: "bookmark") }
             } else {
@@ -4165,6 +4340,18 @@ private extension ChatScreen {
         } else {
             VStack(alignment: message.outgoing ? .trailing : .leading, spacing: 3) {
                 timelineRow(message, rowWidth: rowWidth)
+                if let translation = translatedMessages[message.id],
+                   translation.source == message.text {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("译文 · \(translation.language)")
+                            .font(.caption2.weight(.semibold)).foregroundColor(.secondary)
+                        Text(translation.text).font(.subheadline).textSelection(.enabled)
+                    }.padding(.horizontal, 11).padding(.vertical, 8)
+                        .background(ChatTheme.surface.opacity(0.92), in: RoundedRectangle(cornerRadius: 13))
+                        .frame(maxWidth: rowWidth * 0.78, alignment: message.outgoing ? .trailing : .leading)
+                } else if translatingID == message.id {
+                    ProgressView("正在翻译…").font(.caption).padding(.horizontal, 11)
+                }
                 if let rows = message.reactions, !rows.isEmpty {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 5) {
@@ -4184,10 +4371,110 @@ private extension ChatScreen {
                     }.padding(.leading, message.outgoing ? 42 : (message.sender == nil ? 2 : 36))
                         .environment(\.layoutDirection, message.outgoing ? .rightToLeft : .leftToRight)
                 }
+                if let keyboard = message.bot_keyboard,
+                   keyboard.kind == "inline" ||
+                   (keyboard.kind == "reply" && message.id == store.messages.last(where: { $0.bot_keyboard?.kind == "reply" })?.id) {
+                    botKeyboardView(keyboard, for: message, rowWidth: rowWidth)
+                }
             }
         }
     }
+    private func botKeyboardView(_ keyboard: BotKeyboard, for message: Message,
+                                 rowWidth: CGFloat) -> some View {
+        VStack(spacing: 4) {
+            ForEach(Array(keyboard.rows.prefix(8).enumerated()), id: \.offset) { _, row in
+                HStack(spacing: 4) {
+                    ForEach(Array(row.prefix(8))) { button in
+                        Button { activateBotButton(button, in: message) } label: {
+                            Text(button.text).font(.subheadline.weight(.medium)).lineLimit(2)
+                                .frame(maxWidth: .infinity, minHeight: 38)
+                                .padding(.horizontal, 5)
+                                .background(ChatTheme.surface, in: RoundedRectangle(cornerRadius: 11))
+                        }.buttonStyle(.plain)
+                            .disabled(botCallbackID != nil || scenePhase != .active)
+                    }
+                }
+            }
+        }.frame(maxWidth: min(rowWidth * 0.83, 360))
+            .padding(.leading, message.outgoing ? 0 : (message.sender == nil ? 2 : 36))
+    }
+    private func activateBotButton(_ button: BotKeyboardButton, in message: Message) {
+        guard scenePhase == .active, store.chat?.id == chat.id,
+              store.messages.contains(where: { $0.id == message.id && $0.chat_id == chat.id }) else { return }
+        switch button.kind {
+        case "text":
+            guard canCompose, editing == nil, button.text.utf16.count <= 4096 else { return }
+            text = button.text
+            cursor = text.utf16.count
+            composerSelection = NSRange(location: cursor, length: 0)
+            requestedCaret = cursor
+            showingStickers = false
+            composerFocused = true
+        case "copy":
+            UIPasteboard.general.string = button.value ?? button.text
+            operationNotice = "已复制"
+        case "url":
+            proposeBotLink(button.url)
+        case "callback":
+            let key = "\(message.id):\(button.row):\(button.column)"
+            guard botCallbackID == nil else { return }
+            let requestID = botCallbackRequests[key] ?? UUID()
+            botCallbackRequests[key] = requestID
+            botCallbackID = key
+            Task {
+                defer { botCallbackID = nil }
+                do {
+                    let reply = try await store.botCallback(chatID: chat.id, messageID: message.id,
+                                                            row: button.row, column: button.column,
+                                                            requestID: requestID)
+                    botCallbackRequests.removeValue(forKey: key)
+                    if !reply.text.isEmpty { operationNotice = reply.text }
+                    if let raw = reply.url { proposeBotLink(raw) }
+                    await store.refreshCurrentChat()
+                } catch { showError(error) }
+            }
+        default: break
+        }
+    }
+    private func proposeBotLink(_ raw: String?) {
+        guard let raw, raw.utf16.count <= 2048, let url = URL(string: raw),
+              let scheme = url.scheme?.lowercased(), ["https", "http", "tg"].contains(scheme) else { return }
+        botLinkPrompt = url
+    }
     static var quickEmoji: [String] { ["👍", "❤", "🔥", "👏", "😁", "🎉", "😍", "🤔", "😢", "👎"] }
+    static var translationLanguages: [TranslationLanguage] {
+        [TranslationLanguage(code: "zh", label: "中文"),
+         TranslationLanguage(code: "en", label: "English"),
+         TranslationLanguage(code: "ja", label: "日本語"),
+         TranslationLanguage(code: "ko", label: "한국어"),
+         TranslationLanguage(code: "es", label: "Español"),
+         TranslationLanguage(code: "fr", label: "Français"),
+         TranslationLanguage(code: "de", label: "Deutsch"),
+         TranslationLanguage(code: "ru", label: "Русский"),
+         TranslationLanguage(code: "ar", label: "العربية"),
+         TranslationLanguage(code: "pt", label: "Português")]
+    }
+    func translate(_ message: Message, into language: TranslationLanguage) {
+        guard translatingID == nil, message.status == "sent", !message.text.isEmpty,
+              scenePhase == .active, store.chat?.id == chat.id,
+              store.messages.contains(where: { $0.id == message.id && $0.text == message.text }) else { return }
+        let identity = store.auth?.contentIdentity
+        translatingID = message.id
+        Task { @MainActor in
+            defer { translatingID = nil }
+            do {
+                let response = try await store.messageAction("translate", chatID: chat.id,
+                                                             messageID: message.id,
+                                                             options: ["to_language_code": language.code])
+                guard identity == store.auth?.contentIdentity, scenePhase == .active,
+                      store.chat?.id == chat.id,
+                      store.messages.contains(where: { $0.id == message.id && $0.text == message.text }),
+                      let value = response.text, !value.isEmpty else { return }
+                translatedMessages[message.id] = TranslationDisplay(source: message.text,
+                                                                     language: language.label, text: value)
+            } catch { showError(error) }
+        }
+    }
     func showReactions(_ message: Message) { pauseReading(); reacting = message }
     func react(_ message: Message, _ emoji: String) {
         guard !reactionBusy, message.status == "sent", store.chat?.id == chat.id else { return }
@@ -4283,6 +4570,17 @@ private extension ChatScreen {
     }
     @ViewBuilder func operationMenu(_ message: Message) -> some View {
         if message.status == "sent" {
+            if !message.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                if translatedMessages[message.id]?.source == message.text {
+                    Button { translatedMessages.removeValue(forKey: message.id) } label: {
+                        Label("隐藏译文", systemImage: "character.book.closed")
+                    }
+                } else {
+                    Button { translating = message } label: {
+                        Label("翻译", systemImage: "character.book.closed")
+                    }.disabled(translatingID != nil)
+                }
+            }
             Button { showReactions(message) } label: { Label("表情回应", systemImage: "face.smiling") }
             Button { presentPlan(.forward, [message]) } label: { Label("转发", systemImage: "arrowshape.turn.up.right") }
             Button { presentPlan(.save, [message]) } label: { Label("收藏", systemImage: "bookmark") }
@@ -4312,6 +4610,15 @@ private extension ChatScreen {
             .sheet(isPresented: $showPollComposer, onDismiss: resumeReading) {
                 PollComposerScreen(chat: chat)
             }
+            .sheet(isPresented: $showForumTopics, onDismiss: resumeReading) {
+                ForumTopicsScreen(chat: chat)
+            }
+            .sheet(isPresented: $showContactComposer, onDismiss: resumeReading) {
+                ContactCardComposerScreen(chat: chat)
+            }
+            .sheet(isPresented: $showLocationComposer, onDismiss: resumeReading) {
+                StaticLocationComposerScreen(chat: chat)
+            }
             .sheet(item: $plan, onDismiss: {
                 resumeReading()
                 if let id = bookmarkedJump { bookmarkedJump = nil; jump(id) }
@@ -4328,6 +4635,24 @@ private extension ChatScreen {
                     }
                 }
                 Button("取消", role: .cancel) {}
+            }
+            .confirmationDialog("选择译文语言", isPresented: Binding(get: { translating != nil },
+                set: { if !$0 { translating = nil } }), titleVisibility: .visible,
+                presenting: translating) { item in
+                ForEach(Self.translationLanguages) { language in
+                    Button(language.label) { translate(item, into: language) }
+                }
+                Button("取消", role: .cancel) {}
+            }
+            .confirmationDialog("打开机器人链接？", isPresented: Binding(get: { botLinkPrompt != nil },
+                set: { if !$0 { botLinkPrompt = nil } }), titleVisibility: .visible) {
+                Button("打开链接") {
+                    if let url = botLinkPrompt { UIApplication.shared.open(url) }
+                    botLinkPrompt = nil
+                }
+                Button("取消", role: .cancel) { botLinkPrompt = nil }
+            } message: {
+                Text(botLinkPrompt?.absoluteString ?? "")
             }
             .alert("提示", isPresented: Binding(get: { operationNotice != nil }, set: { if !$0 { operationNotice = nil } })) {
                 Button("知道了", role: .cancel) {}
@@ -4351,6 +4676,9 @@ private struct PollComposerScreen: View {
     @State private var options = [PollDraftOption(), PollDraftOption()]
     @State private var anonymous = true
     @State private var multiple = false
+    @State private var quiz = false
+    @State private var correctOptionID: UUID?
+    @State private var explanation = ""
     @State private var sending = false
     @State private var notice: String?
     @State private var requestID = UUID()
@@ -4363,7 +4691,9 @@ private struct PollComposerScreen: View {
         let choices = preparedOptions
         return !preparedQuestion.isEmpty && preparedQuestion.utf16.count <= 255 &&
             (2...10).contains(choices.count) && choices.allSatisfy { !$0.isEmpty && $0.utf16.count <= 100 } &&
-            Set(choices.map { $0.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current) }).count == choices.count
+            Set(choices.map { $0.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current) }).count == choices.count &&
+            (!quiz || (correctOptionID.map { id in options.contains { $0.id == id } } == true &&
+                       explanation.utf16.count <= 200 && explanation.filter { $0 == "\n" }.count <= 2))
     }
     var body: some View {
         AppNavigation {
@@ -4384,6 +4714,12 @@ private struct PollComposerScreen: View {
                 Section("选项") {
                     ForEach($options) { $option in
                         HStack(spacing: 8) {
+                            if quiz {
+                                Button { correctOptionID = option.id } label: {
+                                    Image(systemName: correctOptionID == option.id ? "checkmark.circle.fill" : "circle")
+                                        .foregroundColor(ChatTheme.accent)
+                                }.accessibilityLabel(correctOptionID == option.id ? "正确答案" : "设为正确答案")
+                            }
                             TextField("投票选项", text: $option.text)
                                 .accessibilityIdentifier("poll.option")
                             if options.count > 2 {
@@ -4401,10 +4737,22 @@ private struct PollComposerScreen: View {
                 }
                 Section("设置") {
                     Toggle("匿名投票", isOn: $anonymous).disabled(chat.isChannel)
-                    Toggle("允许多选", isOn: $multiple)
+                    Toggle("测验模式", isOn: $quiz)
+                    Toggle("允许多选", isOn: $multiple).disabled(quiz)
                     if chat.isChannel {
                         Text("频道投票须匿名。")
                             .font(.footnote).foregroundColor(.secondary)
+                    }
+                    if quiz {
+                        Text("点按选项左侧圆圈设置正确答案。")
+                            .font(.footnote).foregroundColor(.secondary)
+                    }
+                }
+                if quiz {
+                    Section("答案说明（可选）") {
+                        TextEditor(text: $explanation).frame(minHeight: 65)
+                        Text("\(explanation.utf16.count) / 200")
+                            .font(.caption).foregroundColor(.secondary)
                     }
                 }
                 if let notice {
@@ -4426,6 +4774,13 @@ private struct PollComposerScreen: View {
         .onChange(of: options.map { $0.text }) { _ in requestID = UUID(); notice = nil }
         .onChange(of: anonymous) { _ in requestID = UUID() }
         .onChange(of: multiple) { _ in requestID = UUID() }
+        .onChange(of: quiz) { enabled in
+            requestID = UUID(); notice = nil
+            if enabled { multiple = false }
+            else { correctOptionID = nil; explanation = "" }
+        }
+        .onChange(of: correctOptionID) { _ in requestID = UUID(); notice = nil }
+        .onChange(of: explanation) { _ in requestID = UUID(); notice = nil }
         .onChange(of: scenePhase) { if $0 == .background { dismiss() } }
         .onChange(of: store.auth?.contentIdentity) { _ in dismiss() }
     }
@@ -4441,19 +4796,529 @@ private struct PollComposerScreen: View {
         let pollOptions = preparedOptions
         let pollAnonymous = chat.isChannel || anonymous
         let pollMultiple = multiple
+        let pollQuiz = quiz
+        let correctIndex = correctOptionID.flatMap { id in options.firstIndex(where: { $0.id == id }) }
+        let quizExplanation = explanation.trimmingCharacters(in: .whitespacesAndNewlines)
         let pollRequestID = requestID
         sending = true; notice = nil
         Task { @MainActor in
             defer { sending = false }
             do {
-                _ = try await store.createPoll(chatID: chat.id, question: pollQuestion,
-                                               options: pollOptions,
-                                               anonymous: pollAnonymous,
-                                               multiple: pollMultiple, requestID: pollRequestID)
+                if pollQuiz, let correctIndex {
+                    _ = try await store.createQuiz(chatID: chat.id, question: pollQuestion,
+                                                   options: pollOptions, anonymous: pollAnonymous,
+                                                   correctOption: correctIndex,
+                                                   explanation: quizExplanation, requestID: pollRequestID)
+                } else {
+                    _ = try await store.createPoll(chatID: chat.id, question: pollQuestion,
+                                                   options: pollOptions, anonymous: pollAnonymous,
+                                                   multiple: pollMultiple, requestID: pollRequestID)
+                }
                 guard originalIdentity == identity else { return }
                 dismiss()
             } catch {
                 guard originalIdentity == identity else { return }
+                notice = error.localizedDescription
+            }
+        }
+    }
+}
+
+private struct ContactCardComposerScreen: View {
+    @EnvironmentObject private var store: SessionStore
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
+    let chat: Chat
+    @State private var firstName = ""
+    @State private var lastName = ""
+    @State private var phoneNumber = ""
+    @State private var sending = false
+    @State private var notice: String?
+    @State private var requestID = UUID()
+
+    private var given: String { firstName.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var family: String { lastName.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var phone: String { phoneNumber.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var identity: ContentIdentity? { store.auth?.contentIdentity }
+    private var authorized: Bool {
+        scenePhase == .active && store.phase == .ready && identity != nil &&
+            store.chat?.id == chat.id && store.chat?.canCompose == true
+    }
+    private var valid: Bool {
+        (1...64).contains(given.utf16.count) && family.utf16.count <= 64 &&
+            !given.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) &&
+            !family.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) &&
+            phone.range(of: "^\\+?[1-9][0-9]{4,14}$", options: .regularExpression) != nil
+    }
+
+    var body: some View {
+        AppNavigation {
+            Form {
+                Section {
+                    TextField("名字", text: $firstName).textContentType(.givenName)
+                        .accessibilityIdentifier("contactCard.firstName")
+                    TextField("姓氏（可选）", text: $lastName).textContentType(.familyName)
+                        .accessibilityIdentifier("contactCard.lastName")
+                    TextField("手机号（含国家码）", text: $phoneNumber).keyboardType(.phonePad)
+                        .textContentType(.telephoneNumber)
+                        .accessibilityIdentifier("contactCard.phone")
+                } header: { Text("联系人") } footer: {
+                    Text("仅发送你填写的姓名与号码，不读取手机通讯录。号码使用国家码和数字，例如 +8613800138000。")
+                }
+                if let notice {
+                    Section { Text(notice).font(.footnote).foregroundColor(.red) }
+                }
+                if sending { Section { ProgressView("正在发送名片…") } }
+            }.disabled(sending)
+                .navigationTitle("发送联系人名片").navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .navigationBarLeading) {
+                        Button("取消") { dismiss() }.disabled(sending)
+                    }
+                    ToolbarItem(placement: .navigationBarTrailing) {
+                        Button("发送") { submit() }.disabled(!valid || !authorized || sending)
+                    }
+                }
+        }
+        .interactiveDismissDisabled(sending)
+        .onChange(of: firstName) { _ in requestID = UUID(); notice = nil }
+        .onChange(of: lastName) { _ in requestID = UUID(); notice = nil }
+        .onChange(of: phoneNumber) { _ in requestID = UUID(); notice = nil }
+        .onChange(of: scenePhase) { if $0 == .background { dismiss() } }
+        .onChange(of: store.auth?.contentIdentity) { _ in dismiss() }
+    }
+
+    private func submit() {
+        guard valid, authorized, !sending else { return }
+        let originalIdentity = identity
+        let name = given, surname = family, number = phone, key = requestID
+        sending = true; notice = nil
+        Task { @MainActor in
+            defer { sending = false }
+            do {
+                _ = try await store.sendContactCard(chatID: chat.id, firstName: name,
+                                                     lastName: surname, phoneNumber: number,
+                                                     requestID: key)
+                guard originalIdentity == identity else { return }
+                dismiss()
+            } catch {
+                guard originalIdentity == identity else { return }
+                notice = error.localizedDescription
+            }
+        }
+    }
+}
+
+private struct PickedMapLocation: Identifiable {
+    let id = UUID()
+    let name: String
+    let coordinate: CLLocationCoordinate2D
+}
+
+private struct TappableLocationMap: UIViewRepresentable {
+    @Binding var selected: PickedMapLocation?
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+    func makeUIView(context: Context) -> MKMapView {
+        let map = MKMapView()
+        map.showsCompass = true
+        map.isRotateEnabled = false
+        map.setVisibleMapRect(.world, animated: false)
+        let tap = UITapGestureRecognizer(target: context.coordinator,
+                                         action: #selector(Coordinator.didTap(_:)))
+        tap.cancelsTouchesInView = false
+        map.addGestureRecognizer(tap)
+        return map
+    }
+    func updateUIView(_ map: MKMapView, context: Context) {
+        context.coordinator.parent = self
+        guard context.coordinator.shownID != selected?.id else { return }
+        context.coordinator.shownID = selected?.id
+        map.removeAnnotations(map.annotations)
+        if let pin = selected {
+            let marker = MKPointAnnotation()
+            marker.coordinate = pin.coordinate
+            marker.title = pin.name
+            map.addAnnotation(marker)
+            map.setRegion(MKCoordinateRegion(center: pin.coordinate,
+                                             span: MKCoordinateSpan(latitudeDelta: 0.025,
+                                                                    longitudeDelta: 0.025)), animated: true)
+        }
+    }
+    final class Coordinator: NSObject {
+        var parent: TappableLocationMap
+        var shownID: UUID?
+        init(_ parent: TappableLocationMap) { self.parent = parent }
+        @objc func didTap(_ gesture: UITapGestureRecognizer) {
+            guard gesture.state == .ended, let map = gesture.view as? MKMapView else { return }
+            let point = gesture.location(in: map)
+            let coordinate = map.convert(point, toCoordinateFrom: map)
+            guard CLLocationCoordinate2DIsValid(coordinate) else { return }
+            parent.selected = PickedMapLocation(name: "地图选点", coordinate: coordinate)
+        }
+    }
+}
+
+private struct StaticLocationComposerScreen: View {
+    @EnvironmentObject private var store: SessionStore
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
+    let chat: Chat
+    @State private var searchText = ""
+    @State private var results: [PickedMapLocation] = []
+    @State private var selected: PickedMapLocation?
+    @State private var sending = false
+    @State private var searching = false
+    @State private var notice: String?
+    @State private var requestID = UUID()
+
+    private var identity: ContentIdentity? { store.auth?.contentIdentity }
+    private var authorized: Bool {
+        scenePhase == .active && store.phase == .ready && identity != nil &&
+            store.chat?.id == chat.id && store.chat?.canCompose == true
+    }
+    private var canSend: Bool {
+        guard let coordinate = selected?.coordinate else { return false }
+        return authorized && !sending && CLLocationCoordinate2DIsValid(coordinate) &&
+            coordinate.latitude.isFinite && coordinate.longitude.isFinite
+    }
+
+    var body: some View {
+        AppNavigation {
+            Form {
+                Section {
+                    TextField("搜索城市、地址或地点", text: $searchText)
+                        .textInputAutocapitalization(.never)
+                        .accessibilityIdentifier("location.search")
+                    if searching { ProgressView("正在查找地点…") }
+                    ForEach(results) { result in
+                        Button {
+                            selected = result
+                            results = []
+                        } label: {
+                            Label(result.name, systemImage: "mappin")
+                                .lineLimit(2)
+                        }
+                    }
+                } header: { Text("查找地点") }
+                Section {
+                    TappableLocationMap(selected: $selected).frame(height: 290)
+                        .accessibilityLabel("地图，点按选取位置")
+                    if let pin = selected {
+                        Label(pin.name, systemImage: "mappin.circle.fill")
+                        Text(String(format: "%.6f, %.6f", pin.coordinate.latitude,
+                                    pin.coordinate.longitude))
+                            .font(.footnote.monospacedDigit()).foregroundColor(.secondary)
+                    } else {
+                        Text("搜索地点或在地图上点按选取要发送的位置。")
+                            .font(.footnote).foregroundColor(.secondary)
+                    }
+                } header: { Text("位置预览") }
+                if let notice {
+                    Section { Text(notice).font(.footnote).foregroundColor(.red) }
+                }
+                if sending { Section { ProgressView("正在发送位置…") } }
+            }.disabled(sending)
+                .navigationTitle("发送位置").navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .navigationBarLeading) {
+                        Button("取消") { dismiss() }.disabled(sending)
+                    }
+                    ToolbarItem(placement: .navigationBarTrailing) {
+                        Button("发送") { submit() }.disabled(!canSend)
+                    }
+                }
+        }
+        .interactiveDismissDisabled(sending)
+        .task(id: searchText) { await searchPlaces() }
+        .onChange(of: selected?.id) { _ in requestID = UUID(); notice = nil }
+        .onChange(of: scenePhase) { if $0 == .background { dismiss() } }
+        .onChange(of: store.auth?.contentIdentity) { _ in dismiss() }
+    }
+
+    private func searchPlaces() async {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard query.count >= 2, query.count <= 100, authorized else {
+            results = []; searching = false; return
+        }
+        do { try await Task.sleep(nanoseconds: 350_000_000) } catch { return }
+        guard !Task.isCancelled, searchText.trimmingCharacters(in: .whitespacesAndNewlines) == query,
+              authorized else { return }
+        searching = true
+        let request = MKLocalSearch.Request()
+        request.naturalLanguageQuery = query
+        let search = MKLocalSearch(request: request)
+        search.start { response, _ in
+            Task { @MainActor in
+                guard searchText.trimmingCharacters(in: .whitespacesAndNewlines) == query,
+                      authorized else { return }
+                results = (response?.mapItems ?? []).prefix(8).compactMap { item in
+                    let coordinate = item.placemark.coordinate
+                    guard CLLocationCoordinate2DIsValid(coordinate) else { return nil }
+                    return PickedMapLocation(name: item.name ?? "位置", coordinate: coordinate)
+                }
+                searching = false
+            }
+        }
+    }
+
+    private func submit() {
+        guard canSend, let pin = selected else { return }
+        let originalIdentity = identity, key = requestID
+        let coordinate = pin.coordinate
+        sending = true; notice = nil
+        Task { @MainActor in
+            defer { sending = false }
+            do {
+                _ = try await store.sendStaticLocation(chatID: chat.id,
+                                                       latitude: coordinate.latitude,
+                                                       longitude: coordinate.longitude,
+                                                       requestID: key)
+                guard originalIdentity == identity else { return }
+                dismiss()
+            } catch {
+                guard originalIdentity == identity else { return }
+                notice = error.localizedDescription
+            }
+        }
+    }
+}
+
+private struct ForumTopicsScreen: View {
+    @EnvironmentObject private var store: SessionStore
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
+    let chat: Chat
+    @State private var query = ""
+    @State private var topics: [ForumTopic] = []
+    @State private var nextOffset: ForumTopicOffset?
+    @State private var loading = false
+    @State private var notice: String?
+    @State private var generation = UUID()
+
+    private var identity: ContentIdentity? { store.auth?.contentIdentity }
+    private var authorized: Bool {
+        scenePhase == .active && store.phase == .ready && identity != nil &&
+            store.chat?.id == chat.id && chat.isGroup
+    }
+    var body: some View {
+        AppNavigation {
+            List {
+                Section {
+                    TextField("搜索话题", text: $query)
+                        .textInputAutocapitalization(.never)
+                        .accessibilityIdentifier("forum.search")
+                }
+                if let notice { Section { Text(notice).font(.footnote).foregroundColor(.red) } }
+                Section {
+                    ForEach(topics) { topic in
+                        NavigationLink {
+                            ForumTopicMessagesScreen(chat: chat, topic: topic)
+                        } label: {
+                            HStack(spacing: 11) {
+                                Image(systemName: topic.is_general ? "bubble.left.and.bubble.right" : "text.bubble")
+                                    .frame(width: 28).foregroundColor(ChatTheme.accent)
+                                VStack(alignment: .leading, spacing: 3) {
+                                    HStack {
+                                        Text(topic.name).font(.headline).lineLimit(1)
+                                        if topic.is_closed { Image(systemName: "lock.fill").font(.caption2) }
+                                    }
+                                    if !topic.last_message.isEmpty {
+                                        Text(topic.last_message).font(.subheadline).foregroundColor(.secondary)
+                                            .lineLimit(1)
+                                    }
+                                }
+                                Spacer(minLength: 0)
+                                if topic.unread_count > 0 {
+                                    Text("\(topic.unread_count)").font(.caption.bold())
+                                        .foregroundColor(.white).padding(.horizontal, 7).padding(.vertical, 3)
+                                        .background(ChatTheme.accent, in: Capsule())
+                                }
+                            }.padding(.vertical, 3)
+                        }
+                    }
+                    if loading { ProgressView("正在载入话题…").frame(maxWidth: .infinity) }
+                    if !loading && topics.isEmpty && notice == nil {
+                        Text("暂无可查看的话题").foregroundColor(.secondary)
+                    }
+                    if nextOffset != nil && !loading {
+                        Button("加载更多话题") { Task { await load(reset: false, generation: generation) } }
+                            .frame(maxWidth: .infinity)
+                    }
+                }
+            }.navigationTitle("论坛话题").navigationBarTitleDisplayMode(.inline)
+                .toolbar { ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("完成") { dismiss() }
+                }}
+        }
+        .task(id: query) {
+            let ticket = generation
+            if !query.isEmpty {
+                do { try await Task.sleep(nanoseconds: 350_000_000) } catch { return }
+            }
+            guard !Task.isCancelled, ticket == generation else { return }
+            await load(reset: true, generation: ticket)
+        }
+        .onChange(of: query) { _ in
+            generation = UUID(); topics = []; nextOffset = nil; notice = nil
+        }
+        .onChange(of: scenePhase) { if $0 == .background { topics = []; dismiss() } }
+        .onChange(of: store.auth?.contentIdentity) { _ in topics = []; dismiss() }
+    }
+
+    private func load(reset: Bool, generation ticket: UUID) async {
+        guard authorized, query.utf16.count <= 100, reset || (!loading && nextOffset != nil) else { return }
+        let originalIdentity = identity, search = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cursor = reset ? nil : nextOffset
+        loading = true; notice = nil
+        defer { if ticket == generation { loading = false } }
+        do {
+            let page = try await store.forumTopics(chatID: chat.id, query: search, offset: cursor)
+            guard ticket == generation, originalIdentity == identity, authorized else { return }
+            if reset { topics = page.topics }
+            else {
+                let seen = Set(topics.map(\.id))
+                topics.append(contentsOf: page.topics.filter { !seen.contains($0.id) })
+            }
+            nextOffset = page.next_offset
+        } catch {
+            guard ticket == generation, originalIdentity == identity, authorized else { return }
+            notice = error.localizedDescription
+        }
+    }
+}
+
+private struct ForumTopicMessagesScreen: View {
+    @EnvironmentObject private var store: SessionStore
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
+    let chat: Chat
+    let topic: ForumTopic
+    @State private var messages: [Message] = []
+    @State private var hasMore = false
+    @State private var loading = false
+    @State private var sending = false
+    @State private var text = ""
+    @State private var requestID = UUID()
+    @State private var notice: String?
+    @State private var focusedMedia: Message?
+
+    private var identity: ContentIdentity? { store.auth?.contentIdentity }
+    private var authorized: Bool {
+        scenePhase == .active && store.phase == .ready && identity != nil &&
+            store.chat?.id == chat.id && chat.isGroup
+    }
+    private var canCompose: Bool {
+        authorized && !topic.is_closed && store.chat?.canCompose == true &&
+            !sending && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && text.utf16.count <= 4096
+    }
+    var body: some View {
+        VStack(spacing: 0) {
+            ScrollView {
+                LazyVStack(spacing: 8) {
+                    if hasMore {
+                        Button("加载更早消息") { Task { await loadEarlier() } }
+                            .disabled(loading).frame(minHeight: 44)
+                    }
+                    if loading && messages.isEmpty { ProgressView("正在载入话题…") }
+                    if messages.isEmpty && !loading && notice == nil {
+                        Text("这个话题还没有可查看的消息。")
+                            .foregroundColor(.secondary).padding(.vertical, 50)
+                    }
+                    ForEach(messages) { message in
+                        MessageBubble(message: message,
+                                      availableWidth: min(UIScreen.main.bounds.width - 32, 620))
+                            .environment(\.onOpenChatMedia, { focusedMedia = $0 })
+                            .id(message.id)
+                    }
+                }.padding(.horizontal, 12).padding(.vertical, 10)
+            }
+            if let notice {
+                Text(notice).font(.footnote).foregroundColor(.red)
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(10)
+            }
+            if topic.is_closed {
+                Label("话题已关闭", systemImage: "lock.fill")
+                    .font(.footnote).foregroundColor(.secondary).padding(12)
+            } else if store.chat?.canCompose == true {
+                HStack(spacing: 8) {
+                    TextField("发送到话题", text: $text)
+                        .submitLabel(.send).onSubmit(send)
+                        .accessibilityIdentifier("forum.composer")
+                    Button { send() } label: {
+                        if sending { ProgressView() }
+                        else { Image(systemName: "arrow.up.circle.fill").font(.title2) }
+                    }.disabled(!canCompose).accessibilityLabel("发送到话题")
+                }.padding(10).modifier(GlassSurface(radius: 20)).padding(9)
+            }
+        }.background(ChatTheme.chatCanvas.ignoresSafeArea())
+            .navigationTitle(topic.name).navigationBarTitleDisplayMode(.inline)
+            .task {
+                await refresh()
+                while !Task.isCancelled {
+                    do { try await Task.sleep(nanoseconds: 3_000_000_000) } catch { break }
+                    if authorized { await refresh() }
+                }
+            }
+            .onChange(of: text) { _ in requestID = UUID() }
+            .onChange(of: scenePhase) { if $0 == .background { messages = []; text = ""; dismiss() } }
+            .onChange(of: store.auth?.contentIdentity) { _ in messages = []; text = ""; dismiss() }
+            .sheet(item: $focusedMedia) { MediaFocusViewer(message: $0, inChat: false) }
+    }
+
+    private func refresh() async {
+        guard authorized, !loading else { return }
+        let originalIdentity = identity
+        loading = true
+        defer { loading = false }
+        do {
+            let page = try await store.forumMessages(chatID: chat.id, topicID: topic.id, limit: 30)
+            guard originalIdentity == identity, authorized else { return }
+            let latest = page.messages.sorted { (Int64($0.id) ?? 0) < (Int64($1.id) ?? 0) }
+            if let first = latest.first, !messages.isEmpty {
+                let lower = Int64(first.id) ?? 0
+                let earlier = messages.filter { (Int64($0.id) ?? 0) < lower }
+                messages = earlier + latest
+            } else { messages = latest; hasMore = page.has_more }
+            notice = nil
+        } catch {
+            guard originalIdentity == identity, authorized else { return }
+            notice = error.localizedDescription
+        }
+    }
+    private func loadEarlier() async {
+        guard authorized, !loading, hasMore, let first = messages.first else { return }
+        let originalIdentity = identity
+        loading = true
+        defer { loading = false }
+        do {
+            let page = try await store.forumMessages(chatID: chat.id, topicID: topic.id,
+                                                     before: first.id, limit: 30)
+            guard originalIdentity == identity, authorized else { return }
+            let seen = Set(messages.map(\.id))
+            messages = (page.messages.filter { !seen.contains($0.id) } + messages)
+                .sorted { (Int64($0.id) ?? 0) < (Int64($1.id) ?? 0) }
+            hasMore = page.has_more
+            notice = nil
+        } catch {
+            guard originalIdentity == identity, authorized else { return }
+            notice = error.localizedDescription
+        }
+    }
+    private func send() {
+        guard canCompose else { return }
+        let originalIdentity = identity, outgoing = text, key = requestID
+        sending = true; notice = nil
+        Task { @MainActor in
+            defer { sending = false }
+            do {
+                _ = try await store.sendForumText(chatID: chat.id, topicID: topic.id,
+                                                  text: outgoing, requestID: key)
+                guard originalIdentity == identity, authorized else { return }
+                if text == outgoing { text = ""; requestID = UUID() }
+                await refresh()
+            } catch {
+                guard originalIdentity == identity, authorized else { return }
                 notice = error.localizedDescription
             }
         }
@@ -4699,6 +5564,7 @@ private struct MessageMediaView: View {
     @State private var selectedPollOptions: Set<Int> = []
     @State private var pollWorking = false
     @State private var pollError: String?
+    @State private var closePollPrompt = false
     private var chosenPollOptionIDs: [Int] {
         message.media?.poll_options?.filter { $0.is_chosen }.map { $0.id } ?? []
     }
@@ -4737,12 +5603,17 @@ private struct MessageMediaView: View {
             placeholder = false
         }
         .sheet(item: $focused) { MediaFocusViewer(message: $0, inChat: false) }
+        .confirmationDialog("结束投票后将不能继续作答", isPresented: $closePollPrompt,
+                            titleVisibility: .visible) {
+            Button("结束投票", role: .destructive) { closePoll() }
+            Button("取消", role: .cancel) {}
+        }
         .onAppear { selectedPollOptions = Set(chosenPollOptionIDs) }
         .onChange(of: chosenPollOptionIDs) { selectedPollOptions = Set($0) }
         .onChange(of: message.id) { _ in selectedPollOptions = Set(chosenPollOptionIDs); pollError = nil }
         .onChange(of: store.auth?.contentIdentity) { _ in
             focused = nil; thumbnail = nil; thumbnailIdentity = nil
-            selectedPollOptions = []; pollError = nil
+            selectedPollOptions = []; pollError = nil; closePollPrompt = false
         }
         .onChange(of: scenePhase) { if $0 == .background { focused = nil; thumbnail = nil } }
         .onDisappear { thumbnail = nil; thumbnailKey = nil; thumbnailIdentity = nil }
@@ -4905,6 +5776,11 @@ private struct MessageMediaView: View {
                 .font(.footnote)
                 .frame(minHeight: 44)
         }
+        if message.outgoing && media.poll_closed != true && canVoteHere {
+            Button("结束投票") { closePollPrompt = true }
+                .disabled(pollWorking).font(.footnote).foregroundColor(.red)
+                .frame(minHeight: 44)
+        }
         if let pollError {
             Text(pollError).font(.caption).foregroundColor(.red).fixedSize(horizontal: false, vertical: true)
         }
@@ -4919,6 +5795,25 @@ private struct MessageMediaView: View {
             do {
                 _ = try await store.messageAction("vote", chatID: message.chat_id, messageID: message.id,
                                                   options: ["option_ids": options])
+                guard identity == store.auth?.contentIdentity else { return }
+                await store.refreshCurrentChat()
+            } catch {
+                guard identity == store.auth?.contentIdentity else { return }
+                pollError = error.localizedDescription
+                await store.refreshCurrentChat()
+            }
+        }
+    }
+    private func closePoll() {
+        guard canVoteHere, message.outgoing, !pollWorking,
+              message.media?.poll_closed != true else { return }
+        pollWorking = true; pollError = nil
+        let identity = store.auth?.contentIdentity
+        Task { @MainActor in
+            defer { pollWorking = false }
+            do {
+                _ = try await store.messageAction("close_poll", chatID: message.chat_id,
+                                                  messageID: message.id)
                 guard identity == store.auth?.contentIdentity else { return }
                 await store.refreshCurrentChat()
             } catch {

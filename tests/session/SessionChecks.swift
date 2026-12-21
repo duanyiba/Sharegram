@@ -113,7 +113,9 @@ import Foundation
     func cancel() {}
     func sameOriginInstallURL(_ raw: String) -> URL? { nil }
     static func json(_ value: Any) -> Data { try! JSONSerialization.data(withJSONObject: value) }
-    static var messages: Data { json(["messages":[["id":"101", "chat_id":"10", "text":"Isolated test message", "outgoing":false, "date":1]], "has_more":false]) }
+    static var messages: Data { json(["messages":[["id":"101", "chat_id":"10", "text":"Isolated test message",
+        "outgoing":false, "date":1, "bot_keyboard":["kind":"inline", "rows":[[["text":"确定", "kind":"callback", "row":0, "column":2]]]]]],
+        "has_more":false]) }
     static func page(_ ids: [Int]) -> Data {
         json(["messages":ids.map { number -> [String: Any] in
             ["id":String(number), "chat_id":"10", "text":"Message \(number)",
@@ -207,6 +209,27 @@ import Foundation
         } else if path == "v1/uploads/send" {
             precondition(body?["caption"] as? String == "附件" && body?["chat_id"] as? String == "10")
             data = Self.json(["id":"111","chat_id":"10","text":"附件","outgoing":true,"date":5,"status":"sent"])
+        } else if path == "v1/bots/commands" {
+            precondition(method == "POST" && body?["chat_id"] as? String == "10")
+            data = Self.json(["commands":[["command":"/start", "description":"开始"]]])
+        } else if path == "v1/bots/callback" {
+            precondition(method == "POST" && body?["chat_id"] as? String == "10"
+                         && body?["message_id"] as? String == "101"
+                         && body?["row"] as? Int == 0 && body?["column"] as? Int == 2
+                         && UUID(uuidString: body?["request_id"] as? String ?? "") != nil)
+            data = Self.json(["ok":true, "text":"已确认", "show_alert":true, "url":NSNull()])
+        } else if path == "v1/bots/inline/query" {
+            precondition(method == "POST" && body?["chat_id"] as? String == "10"
+                         && body?["bot_username"] as? String == "samplebot"
+                         && body?["query"] as? String == "hello")
+            data = Self.json(["results":[["token":String(repeating:"A", count:32),
+                "kind":"article", "title":"结果", "description":"内联消息"]], "next_offset":""])
+        } else if path == "v1/bots/inline/send" {
+            precondition(method == "POST" && body?["chat_id"] as? String == "10"
+                         && body?["token"] as? String == String(repeating:"A", count:32)
+                         && UUID(uuidString: body?["request_id"] as? String ?? "") != nil)
+            data = Self.json(["id":"206", "chat_id":"10", "text":"内联消息", "outgoing":true,
+                              "date":7, "status":"sent"])
         } else if path == "v1/actions" {
             precondition(method == "POST" && body?["request_id"] is String)
             switch body?["action"] as? String {
@@ -222,6 +245,29 @@ import Foundation
                              && body?["options"] as? [String] == ["一", "二"]
                              && body?["anonymous"] as? Bool == true && body?["multiple"] as? Bool == false)
                 data = Self.json(["ok":true, "pending":false, "message_id":"200"])
+            case "create_quiz":
+                precondition(body?["chat_id"] as? String == "-500" && body?["question"] as? String == "哪项正确？"
+                             && body?["options"] as? [String] == ["甲", "乙"]
+                             && body?["correct_option_ids"] as? [Int] == [1]
+                             && body?["explanation"] as? String == "乙正确")
+                data = Self.json(["ok":true, "pending":false, "message_id":"205"])
+            case "close_poll":
+                precondition(body?["chat_id"] as? String == "10" && body?["message_id"] as? String == "101")
+                data = Self.json(["ok":true])
+            case "send_contact":
+                precondition(body?["chat_id"] as? String == "10" && body?["first_name"] as? String == "小明"
+                             && body?["last_name"] as? String == "林"
+                             && body?["phone_number"] as? String == "+8613800138000")
+                data = Self.json(["ok":true, "pending":false, "message_id":"201"])
+            case "send_location":
+                precondition(body?["chat_id"] as? String == "10"
+                             && body?["latitude"] as? Double == 31.2304
+                             && body?["longitude"] as? Double == 121.4737)
+                data = Self.json(["ok":true, "pending":false, "message_id":"202"])
+            case "translate":
+                precondition(body?["chat_id"] as? String == "10" && body?["message_id"] as? String == "101"
+                             && body?["to_language_code"] as? String == "zh")
+                data = Self.json(["ok":true, "text":"译文", "language":"zh"])
             default: fatalError("Unexpected message action")
             }
         } else if path == "v1/profile" {
@@ -236,6 +282,18 @@ import Foundation
                                       "unread_count":0, "is_channel":true, "can_send":Self.channelCanSend],
                               "title":"Channel", "is_channel":true, "is_group":false,
                               "is_member":true, "can_send":Self.channelCanSend, "can_join":false])
+        } else if path == "v1/chats/topics" {
+            precondition(method == "POST" && body?["chat_id"] as? String == "-500"
+                         && body?["limit"] as? Int == 30)
+            data = Self.json(["topics":[["id":42, "name":"开发", "is_general":false,
+                                          "is_closed":false, "unread_count":1,
+                                          "last_message":"话题消息"]], "next_offset":NSNull()])
+        } else if path == "v1/chats/topics/messages" {
+            precondition(method == "POST" && body?["chat_id"] as? String == "-500"
+                         && body?["topic_id"] as? Int == 42 && body?["limit"] as? Int == 30)
+            data = Self.json(["messages":[["id":"203", "chat_id":"-500", "topic_id":42,
+                                            "text":"话题消息", "outgoing":false, "date":5]],
+                              "has_more":false])
         } else if path == "v1/links/resolve" {
             precondition(method == "POST" && body?["url"] as? String == "https://t.me/club")
             data = Self.json(["chat":["id":"-500","title":"Club","last_message":"","unread_count":0,"is_group":true,"can_send":true]])
@@ -356,6 +414,11 @@ import Foundation
         } else if path == "v1/chats/-10020/messages" && method == "POST" {
             precondition(Self.channelSendForbidden)
             throw APIError(status:403, message:"No posting permission", code:"READ_ONLY_CHANNEL")
+        } else if path == "v1/chats/-500/messages" && method == "POST" {
+            precondition(body?["topic_id"] as? Int == 42 && body?["text"] as? String == "主题回复"
+                         && body?["request_id"] is String)
+            data = Self.json(["id":"204", "chat_id":"-500", "topic_id":42,
+                              "text":"主题回复", "outgoing":true, "date":6, "status":"sent"])
         } else if path.hasSuffix("/messages") && method == "POST" {
             Self.sendRequestIDs.append(body?["request_id"] as? String ?? "")
             if let sticker = body?["sticker_id"] as? String {
@@ -731,12 +794,45 @@ import Foundation
             let vote = try await store.messageAction("vote", chatID:"10", messageID:"101",
                                                      options:["option_ids":[0]])
             check(vote.ok, "poll voting keeps the selected message and option within the active chat")
+            let closed = try await store.messageAction("close_poll", chatID:"10", messageID:"101")
+            check(closed.ok, "poll closure carries the selected message and request ID")
+            let card = try await store.sendContactCard(chatID:"10", firstName:"小明", lastName:"林",
+                                                       phoneNumber:"+8613800138000", requestID:UUID())
+            check(card.ok && card.message_id == "201", "manual contact card sends only chosen fields")
+            let location = try await store.sendStaticLocation(chatID:"10", latitude:31.2304,
+                                                               longitude:121.4737, requestID:UUID())
+            check(location.ok && location.message_id == "202", "static location sends selected coordinates")
+            let translated = try await store.messageAction("translate", chatID:"10", messageID:"101",
+                                                           options:["to_language_code":"zh"])
+            check(translated.text == "译文", "message translation stays within the active chat")
+            let commands = try await store.botCommands(chatID:"10")
+            check(commands.first?.command == "/start", "bot commands remain scoped to the current chat")
+            let callback = try await store.botCallback(chatID:"10", messageID:"101",
+                                                        row:0, column:2, requestID:UUID())
+            check(callback.ok && callback.text == "已确认", "bot callback uses visible keyboard coordinates")
+            let inline = try await store.inlineBotQuery(chatID:"10", username:"samplebot", query:"hello")
+            check(inline.results.count == 1, "inline results are scoped and expose opaque tokens")
+            let inlineMessage = try await store.sendInlineBotResult(chatID:"10", token:inline.results[0].token,
+                                                                     requestID:UUID())
+            check(inlineMessage.outgoing && inlineMessage.chat_id == "10", "inline send stays in the current chat")
             let group = Chat(id:"-500", title:"Group", last_message:"", unread_count:0)
             store.chat = group
+            let topics = try await store.forumTopics(chatID:"-500")
+            check(topics.topics.first?.id == 42, "forum list stays in the current group")
+            let thread = try await store.forumMessages(chatID:"-500", topicID:42)
+            check(thread.messages.first?.topic_id == 42, "forum history stays in its topic")
+            let topicPost = try await store.sendForumText(chatID:"-500", topicID:42,
+                                                          text:"主题回复", requestID:UUID())
+            check(topicPost.topic_id == 42 && topicPost.outgoing,
+                  "forum reply includes topic identity and current group")
             let poll = try await store.createPoll(chatID:"-500", question:"选哪一个？",
                                                   options:["一", "二"], anonymous:true,
                                                   multiple:false, requestID:UUID())
             check(poll.ok && poll.message_id == "200", "poll creation sends the current group and returns its message")
+            let quiz = try await store.createQuiz(chatID:"-500", question:"哪项正确？",
+                                                  options:["甲", "乙"], anonymous:true,
+                                                  correctOption:1, explanation:"乙正确", requestID:UUID())
+            check(quiz.ok && quiz.message_id == "205", "quiz creation carries the correct choice")
             store.chat = chat
             do {
                 try await store.sendAttachment(file, chatID:"20", caption:"", replyTo:nil) { _ in }
